@@ -606,9 +606,11 @@ describe('MatchView — unmount cleanup', () => {
   });
 
   it('BUG: crowd ambience keeps looping after the match screen is unmounted', () => {
+    // Only the sources this mount creates (earlier tests' sources share the same list).
+    const first = h.audioSources.length;
     const { unmount } = mount();
     runFrames(2);
-    const crowd = h.audioSources.filter((src) => src.loop);
+    const crowd = h.audioSources.slice(first).filter((src: any) => src.loop);
     expect(crowd.length).toBeGreaterThan(0);
     unmount();
     const stillRunning = crowd.filter((src) => src.stop.mock.calls.length === 0 && src.disconnect.mock.calls.length === 0);
