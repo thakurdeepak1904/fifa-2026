@@ -491,7 +491,39 @@ export function setCareerLineup(
   t.freeKickTakerId = pick(lineup.freeKickTakerId, t.freeKickTakerId, starting[0]);
   t.cornerTakerId = pick(lineup.cornerTakerId, t.cornerTakerId, starting[0]);
   recalcTeamRatings(t);
+  next.customLineup = true;
   return { ok: true, career: next };
+}
+
+/**
+ * Put `playerId` into starting slot `slot` of the user's club. A player who is already in the XI swaps
+ * places with the slot's current player; a bench player replaces them (who goes to the bench).
+ */
+export function setCareerStarter(
+  career: CareerState,
+  slot: number,
+  playerId: string,
+): { ok: true; career: CareerState } | { ok: false; error: string } {
+  const team = career.customTeams[career.teamId];
+  if (!team) return { ok: false, error: 'Club not found.' };
+  if (!Number.isInteger(slot) || slot < 0 || slot > 10) return { ok: false, error: 'Unknown lineup slot.' };
+  const starting = [...team.startingIds];
+  const current = starting[slot];
+  if (current === playerId) return { ok: true, career };
+  const existing = starting.indexOf(playerId);
+  if (existing >= 0) starting[existing] = current;
+  starting[slot] = playerId;
+  const benchIds = [current, ...team.benchIds.filter((id) => id !== playerId && id !== current)].filter((id) => !starting.includes(id));
+  // A captain or taker who drops out of the XI hands the role to the player who came in.
+  const keep = (id: string) => (starting.includes(id) ? id : id === current ? playerId : id);
+  return setCareerLineup(career, {
+    startingIds: starting,
+    benchIds,
+    captainId: keep(team.captainId),
+    penaltyTakerId: keep(team.penaltyTakerId),
+    freeKickTakerId: keep(team.freeKickTakerId),
+    cornerTakerId: keep(team.cornerTakerId),
+  });
 }
 
 export function runTrainingDrill(

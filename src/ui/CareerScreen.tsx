@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Play, FastForward, Trash2, ArrowRightLeft, Dumbbell, Mail } from 'lucide-react';
 import { CareerFixture, CareerState } from '../game/types';
 import { CLUB_TEAMS } from '../data/teams';
+import { FORMATIONS } from '../data/formations';
 import {
   buyPlayerTransfer,
   computeCareerStandings,
@@ -10,6 +11,8 @@ import {
   promoteYouthProspect,
   runTrainingDrill,
   sellPlayerTransfer,
+  setCareerLineup,
+  setCareerStarter,
   simulateCareerMatchday,
   simulateOtherMatchdayFixtures,
   startNextCareerSeason,
@@ -30,7 +33,7 @@ export const CareerScreen: React.FC<CareerScreenProps> = ({
 }) => {
   const [selectedClub, setSelectedClub] = useState('mad');
   const [managerName, setManagerName] = useState('Alex Mercer');
-  const [tab, setTab] = useState<'overview' | 'table' | 'transfers' | 'training' | 'youth' | 'inbox'>('overview');
+  const [tab, setTab] = useState<'overview' | 'lineup' | 'table' | 'transfers' | 'training' | 'youth' | 'inbox'>('overview');
   const [searchMarket, setSearchMarket] = useState('');
   const [trainFocus, setTrainFocus] = useState<'pace' | 'shooting' | 'passing' | 'dribbling' | 'defending' | 'fitness'>('shooting');
 
@@ -130,6 +133,7 @@ export const CareerScreen: React.FC<CareerScreenProps> = ({
 
       <div className="tabs">
         <button className={`tab-btn ${tab === 'overview' ? 'active' : ''}`} onClick={() => setTab('overview')}>Hub</button>
+        <button id="career-tab-lineup" className={`tab-btn ${tab === 'lineup' ? 'active' : ''}`} onClick={() => setTab('lineup')}>Lineup</button>
         <button className={`tab-btn ${tab === 'table' ? 'active' : ''}`} onClick={() => setTab('table')}>League Table</button>
         <button className={`tab-btn ${tab === 'transfers' ? 'active' : ''}`} onClick={() => setTab('transfers')}>
           <ArrowRightLeft size={13} /> Transfers
@@ -190,6 +194,80 @@ export const CareerScreen: React.FC<CareerScreenProps> = ({
           </div>
         </div>
       )}
+
+      {tab === 'lineup' && (() => {
+        const slots = FORMATIONS[userTeam.defaultTactics.formation]?.slots ?? FORMATIONS['4-3-3'].slots;
+        const byId = new Map(userTeam.players.map((p) => [p.id, p]));
+        const starters = userTeam.startingIds.map((id) => byId.get(id)).filter((p): p is NonNullable<typeof p> => !!p);
+        const bench = userTeam.players.filter((p) => !userTeam.startingIds.includes(p.id));
+        const apply = (res: ReturnType<typeof setCareerStarter>) => {
+          if (res.ok) onUpdateCareer(res.career);
+          else onNotify(res.error);
+        };
+        const setRole = (role: 'captainId' | 'penaltyTakerId' | 'freeKickTakerId' | 'cornerTakerId', id: string) =>
+          apply(setCareerLineup(career, {
+            startingIds: userTeam.startingIds,
+            benchIds: userTeam.benchIds,
+            captainId: userTeam.captainId,
+            penaltyTakerId: userTeam.penaltyTakerId,
+            freeKickTakerId: userTeam.freeKickTakerId,
+            cornerTakerId: userTeam.cornerTakerId,
+            [role]: id,
+          }));
+        return (
+          <div className="panel" data-testid="career-lineup">
+            <h3 style={{ fontSize: 22, color: 'var(--gold)', marginBottom: 6 }}>Starting XI</h3>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 12 }}>
+              Pick anyone in your squad, signings and promoted youth included. Picking a player who already starts swaps the two.
+            </div>
+            <table className="data-table">
+              <thead><tr><th>Slot</th><th>Player</th><th>Pos</th><th>OVR</th><th>Fitness</th></tr></thead>
+              <tbody>
+                {userTeam.startingIds.map((id, i) => {
+                  const p = byId.get(id);
+                  const slotLabel = slots[i]?.subPosition ?? `#${i + 1}`;
+                  const options = i === 0 ? userTeam.players.filter((q) => q.position === 'GK') : userTeam.players;
+                  return (
+                    <tr key={`slot-${i}`}>
+                      <td><label htmlFor={`lineup-slot-${i}`}>{slotLabel}</label></td>
+                      <td>
+                        <select id={`lineup-slot-${i}`} className="select" value={id} onChange={(e) => apply(setCareerStarter(career, i, e.target.value))}>
+                          {options.map((q) => (
+                            <option key={q.id} value={q.id}>
+                              {q.name} ({q.subPosition} {q.ovr}){userTeam.startingIds.includes(q.id) && q.id !== id ? ' · starting' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>{p?.subPosition}</td>
+                      <td>{p?.ovr}</td>
+                      <td>{p?.fitness}%</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <div className="grid-2" style={{ marginTop: 14, gap: 12 }}>
+              {([
+                ['captainId', 'Captain'],
+                ['penaltyTakerId', 'Penalty Taker'],
+                ['freeKickTakerId', 'Free Kick Taker'],
+                ['cornerTakerId', 'Corner Taker'],
+              ] as const).map(([role, label]) => (
+                <div className="field" key={role}>
+                  <label htmlFor={`lineup-${role}`}>{label}</label>
+                  <select id={`lineup-${role}`} className="select" value={userTeam[role]} onChange={(e) => setRole(role, e.target.value)}>
+                    {starters.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}
+                  </select>
+                </div>
+              ))}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 12 }}>
+              Bench: {bench.map((p) => p.name).join(', ') || 'none'}
+            </div>
+          </div>
+        );
+      })()}
 
       {tab === 'table' && (
         <div className="panel">

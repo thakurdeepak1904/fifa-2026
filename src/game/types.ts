@@ -500,6 +500,8 @@ export interface CareerState {
   topScorers: Record<string, { playerId: string; name: string; teamId: string; goals: number }>;
   trophies: string[];
   seasonComplete: boolean;
+  /** True once the manager has picked the club's XI in the career Lineup tab; that lineup then wins over a Squad Builder one. */
+  customLineup?: boolean;
 }
 
 // Skill Games

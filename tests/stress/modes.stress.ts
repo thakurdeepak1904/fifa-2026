@@ -6,7 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { createTournament, simulateAllPendingInStage } from '../../src/modes/tournament';
 import {
   buyPlayerTransfer, createCareer, promoteYouthProspect, runTrainingDrill, sellPlayerTransfer,
-  simulateCareerMatchday, startNextCareerSeason, computeCareerStandings,
+  simulateCareerMatchday, startNextCareerSeason, computeCareerStandings, setCareerStarter,
 } from '../../src/modes/career';
 import { TEAMS } from '../../src/data/teams';
 import type { CareerState, TournamentState } from '../../src/game/types';
@@ -87,7 +87,7 @@ describe('modes stress', () => {
     const realRandom = Math.random;
     const r = rng(77);
     Math.random = r; // career code uses Math.random; make the run repeatable
-    let buys = 0, sells = 0, drills = 0, promotions = 0, maxJsonKB = 0;
+    let buys = 0, sells = 0, drills = 0, promotions = 0, lineupChanges = 0, maxJsonKB = 0;
     try {
       for (let k = 0; k < careers; k++) {
         const clubs = TEAMS.filter((t) => (t as any).type === 'club' || (t as any).isClub);
@@ -117,6 +117,12 @@ describe('modes stress', () => {
             if (r() < 0.1 && c.youthProspects.length) {
               const res = promoteYouthProspect(c, c.youthProspects[0].id); if (res.ok) { c = res.career; promotions++; }
             }
+            if (r() < 0.4) {
+              // Pick a random squad member (signings and youth included) for a random XI slot.
+              const u = c.customTeams[c.teamId];
+              const pick = u.players[Math.floor(r() * u.players.length)];
+              const res = setCareerStarter(c, Math.floor(r() * 11), pick.id); if (res.ok) { c = res.career; lineupChanges++; }
+            }
             c = simulateCareerMatchday(c);
             guard++;
             const err = checkCareer(c);
@@ -133,7 +139,7 @@ describe('modes stress', () => {
       Math.random = realRandom;
     }
     report('careers', {
-      careers, seasons, seconds: +((performance.now() - t0) / 1000).toFixed(1), buys, sells, drills, promotions,
+      careers, seasons, seconds: +((performance.now() - t0) / 1000).toFixed(1), buys, sells, drills, promotions, lineupChanges,
       maxCareerJsonKB: +maxJsonKB.toFixed(0), failures: failures.length,
     });
     expect(failures).toEqual([]);
