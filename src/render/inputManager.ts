@@ -1,9 +1,13 @@
 import { ControlInput, ControlScheme } from '../game/types';
+import { KEY_BINDINGS, KeyBindings } from './keyBindings';
+
+export { KEY_BINDINGS } from './keyBindings';
+export type { KeyBindings } from './keyBindings';
 
 /** Keys that may be adopted as "held" from OS auto-repeat (movement/sprint only, never actions). */
-const HOLD_ONLY_KEYS = new Set([
-  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight',
-]);
+function holdOnlyKeys(b: KeyBindings): Set<string> {
+  return new Set([...b.up, ...b.down, ...b.left, ...b.right, ...b.sprint]);
+}
 
 // Standard gamepad mapping
 const PAD_START = 9;
@@ -17,6 +21,8 @@ export class InputManager {
   private onPauseCallback?: () => void;
   private onCameraCallback?: () => void;
   private scheme: ControlScheme = 'wasd';
+  private bindings: KeyBindings = KEY_BINDINGS.wasd;
+  private holdOnly: Set<string> = holdOnlyKeys(KEY_BINDINGS.wasd);
   private enabled = true;
   private prevPadButtons = new Set<number>();
 
@@ -40,7 +46,15 @@ export class InputManager {
   }
 
   public setScheme(scheme: ControlScheme): void {
-    this.scheme = scheme;
+    this.scheme = KEY_BINDINGS[scheme] ? scheme : 'wasd';
+    this.bindings = KEY_BINDINGS[this.scheme];
+    this.holdOnly = holdOnlyKeys(this.bindings);
+    // Keys held under the old layout may mean something else now.
+    this.clearAll();
+  }
+
+  public getScheme(): ControlScheme {
+    return this.scheme;
   }
 
   /**
@@ -79,7 +93,7 @@ export class InputManager {
     // OS auto-repeat of a key we never saw go down (held before we attached / before resume)
     // is not a fresh press. Movement/sprint keys are adopted as held so movement continues.
     if (e.repeat && !this.keys.has(code)) {
-      if (HOLD_ONLY_KEYS.has(code)) this.keys.add(code);
+      if (this.holdOnly.has(code)) this.keys.add(code);
       return;
     }
 
@@ -131,29 +145,29 @@ export class InputManager {
     let moveZ = 0;
 
     // Tele broadcast screen: +X is right, -X is left, +Z is down (towards camera), -Z is up
-    const useLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
-    const useRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
-    const useUp = this.keys.has('KeyW') || this.keys.has('ArrowUp');
-    const useDown = this.keys.has('KeyS') || this.keys.has('ArrowDown');
+    const b = this.bindings;
+    const held = (codes: string[]) => codes.some((c) => this.keys.has(c));
+    const pressed = (codes: string[]) => codes.some((c) => this.justPressed.has(c));
+    const released = (codes: string[]) => codes.some((c) => this.justReleased.has(c));
 
-    if (useLeft) moveX -= 1;
-    if (useRight) moveX += 1;
-    if (useUp) moveZ -= 1;
-    if (useDown) moveZ += 1;
+    if (held(b.left)) moveX -= 1;
+    if (held(b.right)) moveX += 1;
+    if (held(b.up)) moveZ -= 1;
+    if (held(b.down)) moveZ += 1;
 
-    let sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-    let pass = this.keys.has('KeyJ') || this.keys.has('KeyX') || this.keys.has('Enter');
-    let passJP = this.justPressed.has('KeyJ') || this.justPressed.has('KeyX') || this.justPressed.has('Enter');
-    let shoot = this.keys.has('KeyK') || this.keys.has('Space');
-    let shootJR = this.justReleased.has('KeyK') || this.justReleased.has('Space');
-    let through = this.keys.has('KeyL') || this.keys.has('KeyZ');
-    let throughJP = this.justPressed.has('KeyL') || this.justPressed.has('KeyZ');
-    let lob = this.keys.has('KeyI') || this.keys.has('KeyV');
-    let lobJP = this.justPressed.has('KeyI') || this.justPressed.has('KeyV');
-    let switchJP = this.justPressed.has('KeyQ') || this.justPressed.has('Tab');
-    let finesse = this.keys.has('KeyE');
-    let chip = this.keys.has('KeyR');
-    let skillJP = this.justPressed.has('KeyF');
+    let sprint = held(b.sprint);
+    let pass = held(b.pass);
+    let passJP = pressed(b.pass);
+    let shoot = held(b.shoot);
+    let shootJR = released(b.shoot);
+    let through = held(b.through);
+    let throughJP = pressed(b.through);
+    let lob = held(b.lob);
+    let lobJP = pressed(b.lob);
+    let switchJP = pressed(b.switchPlayer);
+    let finesse = held(b.finesse);
+    let chip = held(b.chip);
+    let skillJP = pressed(b.skill);
 
     // Optional Gamepad API polling (first connected pad; buttons are edge-detected per frame)
     const gp = this.readPad();
@@ -186,12 +200,11 @@ export class InputManager {
       this.wasShootDown = false;
     }
 
-    const held = this.shootHoldTime;
+    const holdTime = this.shootHoldTime;
     if (!shoot) {
       this.shootHoldTime = 0;
     }
 
-    void this.scheme;
     this.justPressed.clear();
     this.justReleased.clear();
 
@@ -203,7 +216,7 @@ export class InputManager {
       passJustPressed: passJP,
       shoot,
       shootJustReleased: shootJR,
-      shootHoldTime: held,
+      shootHoldTime: holdTime,
       throughBall: through,
       throughJustPressed: throughJP,
       lob,

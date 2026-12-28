@@ -134,16 +134,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <div className="field">
               <label htmlFor="set-control-scheme">Control Scheme</label>
               <select id="set-control-scheme" className="select" value={s.controlScheme} onChange={(e) => update({ controlScheme: e.target.value as GameSettings['controlScheme'] })}>
-                <option value="wasd">WASD / Arrows</option>
-                <option value="arrows">Arrow Keys Primary</option>
+                <option value="wasd">WASD move · J/K/L/I actions</option>
+                <option value="arrows">Arrow keys move · S/D/W/A actions</option>
               </select>
             </div>
             <div className="field">
               <label htmlFor="set-assist">Pass/Shot Assist</label>
               <select id="set-assist" className="select" value={s.assistLevel} onChange={(e) => update({ assistLevel: e.target.value as GameSettings['assistLevel'] })}>
-                <option value="assisted">Assisted</option>
-                <option value="semi">Semi-Assisted</option>
-                <option value="manual">Manual</option>
+                <option value="assisted">Assisted (auto-target)</option>
+                <option value="semi">Semi-Assisted (aim decides)</option>
+                <option value="manual">Manual (full aim, no help)</option>
               </select>
             </div>
           </div>

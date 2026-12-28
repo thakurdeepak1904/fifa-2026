@@ -25,6 +25,7 @@ import { getStadiumById } from '../data/stadiums';
 import { FORMATION_LIST, FORMATIONS } from '../data/formations';
 import { StadiumRenderer } from '../render/StadiumRenderer';
 import { InputManager } from '../render/inputManager';
+import { getKeyBindings } from '../render/keyBindings';
 import { soundEngine } from '../audio/soundEngine';
 
 interface MatchViewProps {
@@ -84,10 +85,11 @@ export const MatchView: React.FC<MatchViewProps> = ({
 
   const cameraRef = useRef<CameraMode>(cameraMode);
   cameraRef.current = cameraMode;
+  const keyLabels = getKeyBindings(appSettings.controlScheme).labels;
   pausedRef.current = paused;
 
   useEffect(() => {
-    const ms = createMatchState(homeTeam, awayTeam, matchSettings, Date.now(), appSettings.colorblindSafeKits);
+    const ms = createMatchState(homeTeam, awayTeam, { ...matchSettings, assistLevel: appSettings.assistLevel }, Date.now(), appSettings.colorblindSafeKits);
     if (startInPenalties) {
       startPenaltyShootout(ms);
     }
@@ -338,14 +340,14 @@ export const MatchView: React.FC<MatchViewProps> = ({
       {/* Controls Hint Pill */}
       {appSettings.showControlsHint && s.phase !== 'fulltime' && s.phase !== 'penalty-shootout' && (
         <div className="controls-bar">
-          <span><span className="kbd">WASD/Arrows</span>Move</span>
-          <span><span className="kbd">Shift</span>Sprint</span>
-          <span><span className="kbd">J</span>Pass</span>
-          <span><span className="kbd">K/Space</span>Shoot</span>
-          <span><span className="kbd">L</span>Through/Slide</span>
-          <span><span className="kbd">I</span>Lob/Cross</span>
-          <span><span className="kbd">Q</span>Switch</span>
-          <span><span className="kbd">E</span>Finesse</span>
+          <span><span className="kbd">{keyLabels.move}</span>Move</span>
+          <span><span className="kbd">{keyLabels.sprint}</span>Sprint</span>
+          <span><span className="kbd">{keyLabels.pass.split(' / ')[0]}</span>Pass</span>
+          <span><span className="kbd">{keyLabels.shoot.replace(' / ', '/')}</span>Shoot</span>
+          <span><span className="kbd">{keyLabels.through.split(' / ')[0]}</span>Through/Slide</span>
+          <span><span className="kbd">{keyLabels.lob.split(' / ')[0]}</span>Lob/Cross</span>
+          <span><span className="kbd">{keyLabels.switchPlayer.split(' / ')[0]}</span>Switch</span>
+          <span><span className="kbd">{keyLabels.finesse}</span>Finesse</span>
           <span><span className="kbd">C</span>Cam</span>
         </div>
       )}
@@ -398,7 +400,7 @@ export const MatchView: React.FC<MatchViewProps> = ({
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
               Round {s.penaltyShootout.round} · {s.penaltyShootout.turn === 'home' ? s.homeTeam.name : s.awayTeam.name} kicking
-              {s.penaltyShootout.lastResult ? ` — ${s.penaltyShootout.lastResult.toUpperCase()}!` : ' · Aim with WASD/Arrows, Shoot with Space/K'}
+              {s.penaltyShootout.lastResult ? ` — ${s.penaltyShootout.lastResult.toUpperCase()}!` : ` · Aim with ${keyLabels.move}, Shoot with ${keyLabels.shoot}`}
             </div>
             <div style={{ display: 'flex', justifyContent: 'center', gap: 18, marginTop: 8 }}>
               {(['home', 'away'] as const).map((side) => (
@@ -678,15 +680,15 @@ export const MatchView: React.FC<MatchViewProps> = ({
                   <tr><th>Action</th><th>Keyboard</th><th>Gamepad</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td>Move / Aim</td><td>WASD or Arrow Keys</td><td>Left Stick</td></tr>
-                  <tr><td>Sprint</td><td>Shift</td><td>RT</td></tr>
-                  <tr><td>Short Pass / Switch</td><td>J / X / Enter</td><td>A</td></tr>
-                  <tr><td>Shoot (Hold Power) / Tackle</td><td>K / Space</td><td>B</td></tr>
-                  <tr><td>Through Ball / Slide Tackle</td><td>L / Z</td><td>Y</td></tr>
-                  <tr><td>Lob / Cross</td><td>I / V</td><td>X</td></tr>
-                  <tr><td>Manual Player Switch</td><td>Q / Tab</td><td>LB</td></tr>
-                  <tr><td>Finesse Shot / Chip Shot</td><td>E / R</td><td>RB</td></tr>
-                  <tr><td>Skill Move Burst</td><td>F</td><td>RS Click</td></tr>
+                  <tr><td>Move / Aim</td><td>{keyLabels.move}</td><td>Left Stick</td></tr>
+                  <tr><td>Sprint</td><td>{keyLabels.sprint}</td><td>RT</td></tr>
+                  <tr><td>Short Pass / Switch</td><td>{keyLabels.pass}</td><td>A</td></tr>
+                  <tr><td>Shoot (Hold Power) / Tackle</td><td>{keyLabels.shoot}</td><td>B</td></tr>
+                  <tr><td>Through Ball / Slide Tackle</td><td>{keyLabels.through}</td><td>Y</td></tr>
+                  <tr><td>Lob / Cross</td><td>{keyLabels.lob}</td><td>X</td></tr>
+                  <tr><td>Manual Player Switch</td><td>{keyLabels.switchPlayer}</td><td>LB</td></tr>
+                  <tr><td>Finesse Shot / Chip Shot</td><td>{keyLabels.finesse} / {keyLabels.chip}</td><td>RB</td></tr>
+                  <tr><td>Skill Move Burst</td><td>{keyLabels.skill}</td><td>RS Click</td></tr>
                   <tr><td>Cycle Camera / Pause</td><td>C / P or Esc</td><td>Start</td></tr>
                 </tbody>
               </table>

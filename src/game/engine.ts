@@ -1,4 +1,5 @@
 import {
+  AssistLevel,
   AudioEvent,
   BallState,
   CommentaryLine,
@@ -1410,6 +1411,7 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
   const dribAttr = getEffectiveAttr(p, 'dribbling');
   const passAttr = getEffectiveAttr(p, 'passing');
   const shootAttr = getEffectiveAttr(p, 'shooting');
+  const assist: AssistLevel = state.settings.assistLevel ?? 'assisted';
 
   const moveLen = Math.hypot(input.moveX, input.moveZ);
   const hasDir = moveLen > 0.1;
@@ -1453,15 +1455,40 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
     // Shooting!
     if (input.shootJustReleased) {
       const gx = dir * PITCH.HALF_LENGTH;
-      const aimOffset = clamp(input.moveZ * 3.0, -3.15, 3.15);
-      const targetZ = Math.abs(input.moveZ) > 0.15 ? aimOffset : randRange(state, -2.5, 2.5);
       const pwr = clamp(input.shootHoldTime / 0.85, 0.25, 1.0);
+      let targetX = gx;
+      let targetZ: number;
+      if (assist === 'manual') {
+        // Manual: the shot goes exactly where the stick (or the player's facing) points, extended to
+        // the goal line, plus an error that grows with power and distance and shrinks with shooting skill.
+        const ax = hasDir ? nx : Math.cos(p.facing);
+        const az = hasDir ? nz : Math.sin(p.facing);
+        const toLine = (gx - p.pos.x) * ax > 0.5 && Math.abs(ax) > 0.05 ? (gx - p.pos.x) / ax : Infinity;
+        const spread = (0.012 + pwr * 0.03) * (1.25 - shootAttr / 130);
+        if (Number.isFinite(toLine) && toLine < 70) {
+          targetZ = p.pos.z + az * toLine + randRange(state, -1, 1) * spread * toLine;
+        } else {
+          // Aiming away from goal: kick along the aim.
+          targetX = p.pos.x + ax * 30;
+          targetZ = p.pos.z + az * 30;
+        }
+      } else {
+        const aimOffset = clamp(input.moveZ * 3.0, -3.15, 3.15);
+        targetZ = Math.abs(input.moveZ) > 0.15 ? aimOffset : randRange(state, -2.5, 2.5);
+        if (assist === 'semi') {
+          // Semi: aimed at goal, but the stick can pull it wide and a small skill-based error is added.
+          const distGoal = Math.hypot(gx - p.pos.x, p.pos.z);
+          const base = Math.abs(input.moveZ) > 0.15 ? clamp(input.moveZ * 4.6, -4.8, 4.8) : targetZ;
+          const err = randRange(state, -1, 1) * distGoal * 0.025 * (1.2 - shootAttr / 150) * (0.6 + pwr * 0.6);
+          targetZ = base + err;
+        }
+      }
       const speedShot = 18.5 + pwr * 15.0 + (shootAttr / 100) * 3.5;
       const loft = input.chip ? 6.6 + pwr * 2.5 : input.finesse ? 2.5 + pwr * 2.8 : 1.6 + pwr * 3.9;
       // curl sign follows the attack direction so the shot bends the same way at both ends
       const spinY = input.finesse ? (targetZ >= 0 ? 5.8 : -5.8) * dir : 0;
       const spinX = input.finesse ? -1.8 : 1.2;
-      kickBall(state, p, gx, targetZ, speedShot, loft, spinY, spinX, 'shot');
+      kickBall(state, p, targetX, targetZ, speedShot, loft, spinY, spinX, 'shot');
       state.chargePower = 0;
       return;
     }
@@ -1473,19 +1500,28 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
       const mates = activePlayers(state, p.team).filter((m) => m.id !== p.id);
       let target: PlayerState | null = null;
       let bestScore = -Infinity;
-      for (const m of mates) {
+      // Assisted picks the best mate in a wide cone; semi only looks close to the aim; manual never targets.
+      const minDot = assist === 'semi' ? 0.82 : 0.15;
+      const dirWeight = assist === 'semi' ? 40 : 18;
+      for (const m of assist === 'manual' ? [] : mates) {
         const dx = m.pos.x - p.pos.x;
         const dz = m.pos.z - p.pos.z;
         const d = Math.hypot(dx, dz);
         if (d < 2.5 || d > 42) continue;
         const dot = (dx * aimX + dz * aimZ) / d;
-        const score = dot * 18 - d * 0.25;
-        if (score > bestScore && dot > 0.15) {
+        const score = dot * dirWeight - d * 0.25;
+        if (score > bestScore && dot > minDot) {
           bestScore = score;
           target = m;
         }
       }
-      if (target) {
+      if (assist === 'manual') {
+        // Manual: straight along the aim; holding sprint plays it longer and firmer.
+        const len = input.sprint ? 26 : 16;
+        const err = randRange(state, -1, 1) * 0.06 * (1.2 - passAttr / 150);
+        const ang = Math.atan2(aimZ, aimX) + err;
+        kickBall(state, p, p.pos.x + Math.cos(ang) * len, p.pos.z + Math.sin(ang) * len, input.sprint ? 21 : 16.5, 0.25, 0, 0, 'pass');
+      } else if (target) {
         const d = distXZ(p.pos, target.pos);
         const passSpeed = clamp(10.5 + d * 0.58 + (passAttr / 100) * 2.5, 11, 25);
         kickBall(state, p, target.pos.x + target.vel.x * 0.22, target.pos.z + target.vel.z * 0.22, passSpeed, 0.25, 0, 0, 'pass');
@@ -1497,7 +1533,7 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
 
     // Through ball
     if (input.throughJustPressed) {
-      const mate = findBestPassTarget(state, p, true, hasDir ? { x: nx / Math.hypot(nx, nz), z: nz / Math.hypot(nx, nz) } : undefined);
+      const mate = assist === 'manual' ? null : findBestPassTarget(state, p, true, hasDir ? { x: nx / Math.hypot(nx, nz), z: nz / Math.hypot(nx, nz) } : undefined);
       if (mate) {
         const tx = mate.pos.x + dir * 9.5;
         const tz = mate.pos.z;
@@ -1513,7 +1549,8 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
     // Lob / Cross
     if (input.lobJustPressed) {
       const gx = dir * PITCH.HALF_LENGTH;
-      const inCrossZone = p.pos.x * dir > 24 && Math.abs(p.pos.z) > 15;
+      // Manual never auto-crosses: the lob goes where you aim.
+      const inCrossZone = assist !== 'manual' && p.pos.x * dir > 24 && Math.abs(p.pos.z) > 15;
       if (inCrossZone) {
         kickBall(state, p, gx - dir * 10, randRange(state, -4, 4), 21.0, 7.0, Math.sign(-p.pos.z) * 4.2 * dir, 0, 'lob');
         pushCommentary(state, `${p.data.name} whips a cross into the box!`, 'exciting');
