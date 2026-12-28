@@ -9,6 +9,8 @@ export default defineConfig({
     hookTimeout: 60 * 1000,
     pool: 'forks',
     // --expose-gc lets the memory checks force a collection before measuring the heap.
-    poolOptions: { forks: { execArgv: ['--expose-gc'] } },
+    execArgv: ['--expose-gc'],
+    // Print the STRESS result lines even when every test passes.
+    silent: false,
   },
 });

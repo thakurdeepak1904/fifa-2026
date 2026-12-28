@@ -148,7 +148,9 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  // Newer Electron passes the URL on the event itself; the second argument is deprecated.
+  mainWindow.webContents.on('will-navigate', (event, legacyUrl) => {
+    const url = (event && typeof event.url === 'string' && event.url) || legacyUrl;
     if (!isAllowedNavigation(url)) {
       event.preventDefault();
     }
