@@ -114,7 +114,7 @@ export const CareerScreen: React.FC<CareerScreenProps> = ({
               </button>
             </>
           )}
-          <button className="btn btn-danger" onClick={() => onUpdateCareer(null)}>
+          <button className="btn btn-danger" onClick={() => { if (window.confirm('Reset your career? All seasons, trophies and transfers will be lost.')) onUpdateCareer(null); }}>
             <Trash2 size={15} /> Reset
           </button>
         </div>

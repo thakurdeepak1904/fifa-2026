@@ -1,20 +1,54 @@
 const { app, BrowserWindow, Menu, ipcMain, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 
 const SAVE_FILE = () => path.join(app.getPath('userData'), 'fifa2026-save.json');
 
 let mainWindow = null;
 
+const APP_INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
+
 function readSaveData() {
+  let file;
+  let raw;
   try {
-    const file = SAVE_FILE();
+    file = SAVE_FILE();
     if (!fs.existsSync(file)) return null;
-    const raw = fs.readFileSync(file, 'utf-8');
-    return JSON.parse(raw);
+    raw = fs.readFileSync(file, 'utf-8');
   } catch (err) {
     console.error('[electron] Failed to read save file:', err);
     return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error('[electron] Save file is corrupted:', err);
+    // Keep the damaged file aside so the next write doesn't destroy what may still be recoverable.
+    if (raw.trim() !== '') {
+      try {
+        const backup = `${file}.corrupt-${Date.now()}`;
+        fs.renameSync(file, backup);
+        console.error(`[electron] Corrupted save moved to ${backup}`);
+      } catch (moveErr) {
+        console.error('[electron] Could not back up the corrupted save file:', moveErr);
+      }
+    }
+    return null;
+  }
+}
+
+// Only the app itself may be navigated to: the dev server's exact origin in development,
+// or the bundled dist/index.html in production.
+function isAllowedNavigation(url) {
+  try {
+    const target = new URL(url);
+    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    if (devUrl) return target.origin === new URL(devUrl).origin;
+    if (target.protocol !== 'file:') return false;
+    return `${target.protocol}//${target.host}${target.pathname}` === APP_INDEX_URL;
+  } catch {
+    return false;
   }
 }
 
@@ -50,7 +84,9 @@ function buildAppMenu() {
         { label: 'Penalty Shootout', click: () => sendMenuAction('penalties') },
         { label: 'Skill Games', click: () => sendMenuAction('skills') },
         { type: 'separator' },
-        { label: 'Pause / Resume', accelerator: 'P', click: () => sendMenuAction('pause') },
+        // registerAccelerator: false — the bare P / C keys are already handled by the in-game
+        // InputManager; registering them here would toggle twice (and swallow typed letters).
+        { label: 'Pause / Resume', accelerator: 'P', registerAccelerator: false, click: () => sendMenuAction('pause') },
         { type: 'separator' },
         { role: 'quit', label: 'Quit FIFA 2026' },
       ],
@@ -59,7 +95,7 @@ function buildAppMenu() {
       label: 'View',
       submenu: [
         { role: 'togglefullscreen', label: 'Toggle Fullscreen' },
-        { label: 'Cycle Camera', accelerator: 'C', click: () => sendMenuAction('camera') },
+        { label: 'Cycle Camera', accelerator: 'C', registerAccelerator: false, click: () => sendMenuAction('camera') },
         { type: 'separator' },
         { role: 'resetZoom' },
         { role: 'reload' },
@@ -113,7 +149,7 @@ function createWindow() {
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith('file://') && !url.startsWith('http://127.0.0.1') && !url.startsWith('http://localhost')) {
+    if (!isAllowedNavigation(url)) {
       event.preventDefault();
     }
   });

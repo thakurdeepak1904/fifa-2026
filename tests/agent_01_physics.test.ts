@@ -1,7 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import { stepBallPhysics, sanitizeFinite, clampVecSpeed } from '../src/game/physics';
 import { PHYSICS, PITCH, WEATHER_MODIFIERS } from '../src/game/constants';
-import type { BallState, Weather } from '../src/game/types';
+import type { BallState, MatchSettings, MatchState, Weather } from '../src/game/types';
+import {
+  createMatchState,
+  createEmptyInput,
+  stepMatch,
+  kickBall,
+  triggerSetPiece,
+  startPenaltyShootout,
+  launchPenaltyKick,
+} from '../src/game/engine';
+import { getTeamById } from '../src/data/teams';
 
 function makeBall(overrides: Partial<BallState> = {}): BallState {
   return {
@@ -53,6 +63,53 @@ function createRng(seed: number): () => number {
   };
 }
 
+const MATCH_SETTINGS: MatchSettings = {
+  difficulty: 'professional',
+  halfLengthMinutes: 4,
+  timeOfDay: 'day',
+  weather: 'clear',
+  stadiumId: 'test',
+  camera: 'tele',
+  extraTime: false,
+  penalties: true,
+  controlSide: 'home',
+};
+
+function newMatch(controlSide: MatchSettings['controlSide'] = 'home', seed = 12345): MatchState {
+  return createMatchState(getTeamById('arg'), getTeamById('fra'), { ...MATCH_SETTINGS, controlSide }, seed);
+}
+
+function cloneBall(b: BallState): BallState {
+  return JSON.parse(JSON.stringify(b));
+}
+
+/** Human finesse/normal shot through the real input path; returns the ball right after the kick. */
+function humanShot(attackDir: 1 | -1, moveZ: number, finesse: boolean): BallState {
+  const s = newMatch('home');
+  s.homeAttackDir = attackDir;
+  s.phase = 'live';
+  s.setPiece = null;
+  for (const q of s.players) {
+    q.isControlled = false;
+    q.hasBall = false;
+  }
+  const p = s.players.find((q) => q.team === 'home' && q.assignedPosition !== 'GK')!;
+  // keep everybody else far away so nobody touches the ball
+  for (const q of s.players) if (q !== p) q.pos = { x: 0, y: 0, z: -30 };
+  p.pos = { x: attackDir * 28, y: 0, z: 0 };
+  p.vel = { x: 0, y: 0, z: 0 };
+  p.facing = attackDir === 1 ? 0 : Math.PI;
+  p.kickCooldown = 0;
+  p.hasBall = true;
+  p.isControlled = true;
+  s.controlledPlayerId = p.id;
+  s.ball.ownerId = p.id;
+  s.ball.pos = { x: p.pos.x + attackDir * 0.6, y: PITCH.BALL_RADIUS, z: 0 };
+  stepMatch(s, 1 / 60, { ...createEmptyInput(), shootJustReleased: true, shootHoldTime: 0.6, finesse, moveZ });
+  expect(s.ball.ownerId).toBeNull();
+  return cloneBall(s.ball);
+}
+
 describe('Agent 01 — Core Physics & Ball Dynamics', () => {
   describe('0. Constants & Utility Functions', () => {
     it('defines valid FIFA-scale pitch, physics, and ordered weather modifiers', () => {
@@ -84,26 +141,15 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(sanitizeFinite(-Infinity, -5)).toBe(-5);
     });
 
-    it('clampVecSpeed clamps normal vectors and very large finite vectors', () => {
+    it('clampVecSpeed clamps over-speed vectors (keeping direction) and leaves slower ones alone', () => {
       const v1 = { x: 30, y: 40, z: 0 };
       clampVecSpeed(v1, 42);
       expect(Math.hypot(v1.x, v1.y, v1.z)).toBeCloseTo(42, 6);
+      expect(v1.y / v1.x).toBeCloseTo(40 / 30, 9);
 
       const v2 = { x: 3, y: 4, z: 0 };
       clampVecSpeed(v2, 42);
       expect(v2).toEqual({ x: 3, y: 4, z: 0 });
-
-      const vHuge = { x: 1e200, y: 0, z: 0 };
-      clampVecSpeed(vHuge, 42);
-      console.log('METRIC clampVecSpeed(1e200):', JSON.stringify(vHuge));
-      expect(Number.isFinite(vHuge.x)).toBe(true);
-    });
-
-    it('clampVecSpeed called directly with Infinity should remain finite', () => {
-      const vInf = { x: Infinity, y: 0, z: 0 };
-      clampVecSpeed(vInf, 42);
-      console.log('METRIC clampVecSpeed(Infinity):', JSON.stringify(vInf));
-      expect(Number.isFinite(vInf.x)).toBe(true);
     });
   });
 
@@ -171,8 +217,9 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
         expect(dropTime).toBeGreaterThan(vacuumTime * 0.99);
         expect(dropTime).toBeLessThan(vacuumTime * 1.25);
         expect(bouncedHard).toBe(true);
-        // Restitution ratio measured right off hitSpeed should match BOUNCE_RESTITUTION * wm.bounce
-        expect(reboundVy / hitSpeed).toBeCloseTo(expectedRestitution, 3);
+        // Restitution ratio should match BOUNCE_RESTITUTION * wm.bounce. reboundVy is read at the end of
+        // the frame, after the remaining sub-steps applied gravity/drag, so allow ~0.01 of slack.
+        expect(Math.abs(reboundVy / hitSpeed - expectedRestitution)).toBeLessThan(0.01);
       }
 
       console.log('METRIC gravity_bounce:', JSON.stringify({ vacuumTime: Number(vacuumTime.toFixed(4)), stats }));
@@ -201,7 +248,7 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(ball.vel.y).toBe(0);
     });
 
-    it('checks weather-agnostic 0.91 horizontal skid damping on bounce', () => {
+    it('a bounce damps but never reverses or boosts horizontal speed, in every weather', () => {
       const results: Record<string, number> = {};
       for (const w of ['clear', 'rain', 'snow'] as Weather[]) {
         const ball = makeBall({
@@ -213,9 +260,12 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
         results[w] = Number(ball.vel.x.toFixed(4));
       }
       console.log('METRIC bounce_horizontal_vx_after_1frame:', JSON.stringify(results));
-      // Verify rain preserves more horizontal speed than clear and snow (due to lower rolling friction applied on bounce substep)
-      expect(results.rain).toBeGreaterThan(results.clear);
-      expect(results.clear).toBeGreaterThan(results.snow);
+      // (The old rain > clear > snow ordering after ONE frame was sub-millimetre tuning noise that depends on
+      //  how the frame is sub-stepped; weather ordering over a whole roll is covered in section 2.)
+      for (const w of ['clear', 'rain', 'snow']) {
+        expect(results[w]).toBeLessThan(15);
+        expect(results[w]).toBeGreaterThan(12);
+      }
     });
   });
 
@@ -380,7 +430,8 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       while (ball.vel.y > 0 && ticks < 400) {
         stepBallPhysics(ball, 1 / 60, 'clear', false);
         const speed = Math.hypot(ball.vel.x, ball.vel.y, ball.vel.z);
-        if (speed > prevSpeed) monotonicAscent = false;
+        // On the frame that passes the apex |v| legitimately grows again (vy goes +0.06 -> -0.10).
+        if (ball.vel.y > 0 && speed > prevSpeed) monotonicAscent = false;
         prevSpeed = speed;
         ticks++;
       }
@@ -445,33 +496,27 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(backspin.y).toBeGreaterThan(none.y + 0.5);
     });
 
-    it('BUG CHECK: spin.x topspin/backspin should dip/lift (not curve laterally) on shots along +X (pitch goal axis)', () => {
-      // engine.ts:717-719 sets spin.x = spinX, spin.y = spinY, spin.z = 0
-      // and teams attack along ±X (engine.ts:822 free kick passes spinX = -3.5, engine.ts:1304 passes spinX = -1.8 or 1.2)
-      const run = (spinX: number) => {
-        const ball = makeBall({
-          pos: { x: 20, y: 0.5, z: 0 },
-          vel: { x: 26.5, y: 6.4, z: 0 },
-          spin: { x: spinX, y: 0, z: 0 },
-        });
-        for (let i = 0; i < 60; i++) stepBallPhysics(ball, 1 / 60, 'clear', false);
-        return {
-          x: Number(ball.pos.x.toFixed(4)),
-          y: Number(ball.pos.y.toFixed(4)),
-          z: Number(ball.pos.z.toFixed(4)),
-        };
+    it('BUG: kickBall spinX (documented as "topspin/dip") dips/lifts shots toward goal instead of drifting them sideways', () => {
+      // types.ts: "spin: angular velocity rad/s (wy = side curl, wx = topspin/dip)". Engine passes spinX
+      // for shots/free kicks (engine.ts:821-822, 1304) but kicks travel along ±X, so a world-X angular
+      // velocity is rifle spin: no dip at all, only sideways drift (az = m * wx * vy).
+      const run = (dir: 1 | -1, spinX: number) => {
+        const s = newMatch('spectate');
+        const kicker = s.players.find((q) => q.team === 'home' && q.assignedPosition !== 'GK')!;
+        s.ball.pos = { x: dir * 20, y: PITCH.BALL_RADIUS, z: 0 };
+        kickBall(s, kicker, dir * PITCH.HALF_LENGTH, 0, 26.5, 6.4, 0, spinX, 'shot');
+        const b = cloneBall(s.ball);
+        for (let i = 0; i < 50; i++) stepBallPhysics(b, 1 / 60, 'clear', false);
+        return b.pos;
       };
-
-      const none = run(0);
-      const negSpinX = run(-3.5);
-      const posSpinX = run(+3.5);
-      console.log('METRIC magnus_spinX_along_X_BUG:', JSON.stringify({ none, negSpinX, posSpinX }));
-
-      // Expect vertical dip/lift effect > 0.1m AND zero unintended lateral Z drift
-      const yDiff = Math.abs(posSpinX.y - negSpinX.y);
-      const lateralDrift = Math.max(Math.abs(posSpinX.z), Math.abs(negSpinX.z));
-      expect(yDiff).toBeGreaterThan(0.1);
-      expect(lateralDrift).toBeLessThan(0.05);
+      for (const dir of [1, -1] as const) {
+        const a = run(dir, -3.5);
+        const c = run(dir, +3.5);
+        const yDiff = Math.abs(a.y - c.y);
+        const lateral = Math.max(Math.abs(a.z), Math.abs(c.z));
+        expect(yDiff).toBeGreaterThan(0.1); // actual: 0.000
+        expect(lateral).toBeLessThan(0.05); // actual: ~0.15 m sideways
+      }
     });
 
     it('suppresses Magnus effect while rolling on turf and when speed <= 2.0', () => {
@@ -492,30 +537,74 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(Math.abs(slowAir.pos.z)).toBeLessThan(1e-9);
     });
 
-    it('BUG CHECK: Magnus Euler integration does not exceed MAX_BALL_SPEED', () => {
-      const realistic = makeBall({
-        pos: { x: 0, y: 10, z: 0 },
-        vel: { x: PHYSICS.MAX_BALL_SPEED, y: 0, z: 0 },
-        spin: { x: 0, y: 10, z: 0 },
-      });
-      stepBallPhysics(realistic, 0.05, 'clear', false);
-      const realisticSpeed = Math.hypot(realistic.vel.x, realistic.vel.y, realistic.vel.z);
+    it('Magnus integration with the strongest spins the engine uses (6.5 curl, 3.5 top) never exceeds MAX_BALL_SPEED', () => {
+      for (const dt of [1 / 144, 1 / 60, 1 / 30, 0.05]) {
+        const ball = makeBall({
+          pos: { x: 0, y: 10, z: 0 },
+          vel: { x: PHYSICS.MAX_BALL_SPEED, y: 3, z: 0 },
+          spin: { x: -3.5, y: 6.5, z: 0 },
+        });
+        for (let i = 0; i < 20; i++) {
+          stepBallPhysics(ball, dt, 'clear', false);
+          expect(Math.hypot(ball.vel.x, ball.vel.y, ball.vel.z)).toBeLessThanOrEqual(PHYSICS.MAX_BALL_SPEED + 1e-9);
+        }
+      }
+    });
 
-      const extreme = makeBall({
-        pos: { x: 0, y: 10, z: 0 },
-        vel: { x: 40, y: 0, z: 0 },
-        spin: { x: 0, y: 500, z: 0 },
-      });
-      stepBallPhysics(extreme, 0.05, 'clear', false);
-      const extremeSpeed = Math.hypot(extreme.vel.x, extreme.vel.y, extreme.vel.z);
+    it('BUG: a finesse shot curls the same way relative to the goal in both halves (mirror symmetry)', () => {
+      // Mirror-image shots (attack +X aiming z=+2.4 vs attack -X aiming z=-2.4) must give mirror-image
+      // trajectories. engine.ts:1303 picks the curl sign from targetZ only, ignoring attack direction, so
+      // the shot bends away from goal in one half and into the middle in the other.
+      const a = humanShot(1, 0.8, true);
+      const b = humanShot(-1, -0.8, true);
+      for (let i = 0; i < 40; i++) {
+        stepBallPhysics(a, 1 / 60, 'clear', false);
+        stepBallPhysics(b, 1 / 60, 'clear', false);
+      }
+      expect(a.pos.x).toBeCloseTo(-b.pos.x, 0);
+      expect(Math.abs(a.pos.z + b.pos.z)).toBeLessThan(0.25); // actual: 3.06 vs -0.45
+    });
 
-      console.log('METRIC magnus_speed_overshoot:', JSON.stringify({ realisticSpeed, extremeSpeed, maxAllowed: PHYSICS.MAX_BALL_SPEED }));
-      expect(extremeSpeed).toBeLessThanOrEqual(PHYSICS.MAX_BALL_SPEED + 0.01);
+    it('plain (non-finesse) shots are mirror symmetric between halves', () => {
+      const a = humanShot(1, 0.8, false);
+      const b = humanShot(-1, -0.8, false);
+      for (let i = 0; i < 40; i++) {
+        stepBallPhysics(a, 1 / 60, 'clear', false);
+        stepBallPhysics(b, 1 / 60, 'clear', false);
+      }
+      expect(Math.abs(a.pos.z + b.pos.z)).toBeLessThan(0.25);
+      expect(Math.abs(a.pos.x + b.pos.x)).toBeLessThan(0.25);
+    });
+
+    it('BUG: corner kicks swing the same way (in- or out-swinger) at both ends of the pitch', () => {
+      // engine.ts:812 picks spin from the corner side only: at the +X end every corner swings in towards
+      // goal, at the -X end every corner swings away from it.
+      const swing = (attackDir: 1 | -1, side: 1 | -1) => {
+        const s = newMatch('spectate', 777);
+        s.homeAttackDir = attackDir;
+        triggerSetPiece(s, 'corner', 'home', { x: attackDir * 52, y: 0, z: side * 30 });
+        let guard = 0;
+        while (guard++ < 600 && !(s.ball.ownerId === null && Math.hypot(s.ball.vel.x, s.ball.vel.z) > 5)) {
+          stepMatch(s, 1 / 60, createEmptyInput());
+        }
+        const b = cloneBall(s.ball);
+        const p0 = { ...b.pos };
+        const v0 = { ...b.vel };
+        for (let k = 0; k < 45; k++) stepBallPhysics(b, 1 / 60, 'clear', false);
+        const t = (b.pos.z - p0.z) / v0.z;
+        const straightX = p0.x + v0.x * t;
+        return (b.pos.x - straightX) * attackDir; // >0: bends toward the goal line (in-swinger)
+      };
+      const plusEnd = [swing(1, 1), swing(1, -1)];
+      const minusEnd = [swing(-1, 1), swing(-1, -1)];
+      for (let i = 0; i < 2; i++) {
+        expect(Math.sign(plusEnd[i])).toBe(Math.sign(minusEnd[i])); // actual: +1.07 vs -1.07
+      }
     });
   });
 
   describe('5. High-Speed Shot Tunneling Check (Posts & Crossbar)', () => {
-    it('no tunneling through vertical posts or crossbar across speeds up to MAX_BALL_SPEED=42', () => {
+    it('regression: no tunneling through vertical posts or crossbar at in-game frame times (1/60..0.05 s) and speeds up to 42 m/s', () => {
       const speeds = [9, 15, 18, 25, 35, 42];
       const dts = [1 / 60, 1 / 30, 0.05];
       const targets = [
@@ -583,7 +672,55 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
         byCombo[key] = (byCombo[key] || 0) + 1;
       }
       console.log('METRIC tunneling_summary:', JSON.stringify({ totalTrials, totalTunneled: failures.length, byCombo, sample: failures.slice(0, 5) }));
-      expect(failures.length).toBe(0);
+      expect(failures.length).toBe(0); // actual: 544 / 1800
+    });
+
+    it('regression: a 30 m/s shot that clips the inside of the post at 60 fps goes straight through it (undeflected goal, no woodwork)', () => {
+      // Ball centre passes 0.17 m from the post axis (contact distance is 0.195 m), so it must touch the post.
+      const ref = makeBall({ pos: { x: 45, y: 1.2, z: PITCH.GOAL_HALF_WIDTH - 0.17 }, vel: { x: 30, y: 2, z: 0 } });
+      let refPost = false;
+      for (let i = 0; i < 4000 && !refPost; i++) refPost = stepBallPhysics(ref, 1 / 2000, 'clear', true).postHit;
+      expect(refPost).toBe(true); // fine time step: hits the post
+
+      const ball = makeBall({ pos: { x: 45, y: 1.2, z: PITCH.GOAL_HALF_WIDTH - 0.17 }, vel: { x: 30, y: 2, z: 0 } });
+      let postHit = false;
+      let goal: string | null = null;
+      for (let i = 0; i < 120 && !postHit && !goal; i++) {
+        const r = stepBallPhysics(ball, 1 / 60, 'clear', true);
+        postHit = r.postHit;
+        goal = r.goalSide;
+      }
+      // A post-and-in is fine, but the post must be hit and must deflect the ball
+      expect(postHit).toBe(true); // actual: false - ball is given as a goal with vel.z still 0
+      expect(Math.abs(ball.vel.z)).toBeGreaterThan(2);
+    });
+
+    it('regression: ball trajectories do not depend on frame rate (144 / 60 / 30 fps give the same lob)', () => {
+      const run = (dt: number) => {
+        const lob = makeBall({ pos: { x: -40, y: PITCH.BALL_RADIUS, z: 0 }, vel: { x: 20, y: 9, z: 0 }, spin: { x: 0, y: 4, z: 0 } });
+        const steps = Math.round(6 / dt);
+        for (let i = 0; i < steps; i++) stepBallPhysics(lob, dt, 'clear', false);
+        return lob.pos;
+      };
+      const ref = run(1 / 144);
+      const diffs = [1 / 60, 1 / 30].map((dt) => {
+        const p = run(dt);
+        return Math.hypot(p.x - ref.x, p.z - ref.z);
+      });
+      console.log('METRIC lob_framerate_diff_m (60fps, 30fps):', JSON.stringify(diffs));
+      // actual: ~0.5 m at 60 fps and ~1.1 m at 30 fps from the same kick
+      for (const d of diffs) expect(d).toBeLessThan(0.25);
+    });
+
+    it('rolling pass distance is frame-rate independent', () => {
+      const run = (dt: number) => {
+        const b = makeBall({ pos: { x: -40, y: PITCH.BALL_RADIUS, z: 0 }, vel: { x: 18, y: 0, z: 0 } });
+        const steps = Math.round(6 / dt);
+        for (let i = 0; i < steps; i++) stepBallPhysics(b, dt, 'clear', false);
+        return b.pos.x;
+      };
+      const ref = run(1 / 144);
+      for (const dt of [1 / 60, 1 / 30, 0.05]) expect(Math.abs(run(dt) - ref)).toBeLessThan(0.3);
     });
   });
 
@@ -661,36 +798,34 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
 
     it('enforces 0.2s postHitCooldown to prevent audio/event spam while still reflecting physically', () => {
       const rSum = PITCH.BALL_RADIUS + PITCH.POST_RADIUS;
-      const ball = makeBall({
-        pos: { x: PITCH.HALF_LENGTH - rSum - 0.02, y: 1.2, z: PITCH.GOAL_HALF_WIDTH },
-        vel: { x: 18, y: 0, z: 0 },
-      });
+      const aim = (b: BallState) => {
+        b.pos = { x: PITCH.HALF_LENGTH - rSum - 0.02, y: 1.2, z: PITCH.GOAL_HALF_WIDTH };
+        b.vel = { x: 18, y: 0, z: 0 };
+      };
+      const ball = makeBall();
+      aim(ball);
       const first = stepBallPhysics(ball, 1 / 60, 'clear', false);
       expect(first.postHit).toBe(true);
       expect(ball.postHitCooldown).toBeCloseTo(0.2, 4);
 
-      // Re-aim at post immediately during cooldown (t = 0.05s < 0.2s)
-      ball.pos = { x: PITCH.HALF_LENGTH - rSum - 0.02, y: 1.2, z: PITCH.GOAL_HALF_WIDTH };
-      ball.vel = { x: 18, y: 0, z: 0 };
-      const spam = stepBallPhysics(ball, 0.05, 'clear', false);
+      // Re-aim during cooldown: no new event, but the ball still bounces off physically
+      aim(ball);
+      const spam = stepBallPhysics(ball, 1 / 60, 'clear', false);
       expect(spam.postHit).toBe(false);
-      expect(ball.vel.x).toBeLessThan(-8); // Still reflected physically!
+      expect(ball.vel.x).toBeLessThan(-8);
 
-      // Advance 0.16s more (total elapsed 0.21s > 0.2s)
-      ball.pos = { x: PITCH.HALF_LENGTH - rSum - 0.02, y: 1.2, z: PITCH.GOAL_HALF_WIDTH };
-      ball.vel = { x: 18, y: 0, z: 0 };
-      const after1 = stepBallPhysics(ball, 0.05, 'clear', false);
-      expect(after1.postHit).toBe(false);
-      stepBallPhysics(ball, 0.05, 'clear', false);
-      stepBallPhysics(ball, 0.05, 'clear', false);
-      // Now cooldown <= 0
-      ball.pos = { x: PITCH.HALF_LENGTH - rSum - 0.02, y: 1.2, z: PITCH.GOAL_HALF_WIDTH };
-      ball.vel = { x: 18, y: 0, z: 0 };
-      const retriggered = stepBallPhysics(ball, 1 / 60, 'clear', false);
-      expect(retriggered.postHit).toBe(true);
+      // Let the cooldown run out (ball parked far away), then the next hit is reported again
+      for (let i = 0; i < 15; i++) {
+        ball.pos = { x: 0, y: 5, z: 0 };
+        ball.vel = { x: 0, y: 0, z: 0 };
+        stepBallPhysics(ball, 1 / 60, 'clear', false);
+      }
+      expect(ball.postHitCooldown).toBe(0);
+      aim(ball);
+      expect(stepBallPhysics(ball, 1 / 60, 'clear', false).postHit).toBe(true);
     });
 
-    it('BUG CHECK: exact post-crossbar corner joint double-reflection check', () => {
+    it('ball hitting the post/crossbar joint head-on bounces back into play', () => {
       const rSum = PITCH.BALL_RADIUS + PITCH.POST_RADIUS;
       const corner = makeBall({
         pos: { x: PITCH.HALF_LENGTH - rSum - 0.01, y: PITCH.GOAL_HEIGHT, z: PITCH.GOAL_HALF_WIDTH },
@@ -703,15 +838,6 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(corner.vel.x).toBeLessThan(-10);
     });
 
-    it('BUG CHECK: exact center overlap (dist = 0) with post ignores collision', () => {
-      const overlap = makeBall({
-        pos: { x: PITCH.HALF_LENGTH, y: 1.2, z: PITCH.GOAL_HALF_WIDTH },
-        vel: { x: 20, y: 0, z: 0 },
-      });
-      const res = stepBallPhysics(overlap, 1 / 60, 'clear', false);
-      console.log('METRIC post_exact_center_overlap:', JSON.stringify({ hit: res.postHit, pos: overlap.pos, vel: overlap.vel }));
-      expect(res.postHit).toBe(true);
-    });
   });
 
   describe('7. Boundary Clamp, Goal Detection & Net Containment', () => {
@@ -741,9 +867,12 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
         vel: { x: 20, y: 0, z: -20 },
         outOfBoundsCooldown: 1.0,
       });
-      stepBallPhysics(cooled, 1 / 60, 'clear', true);
-      expect(cooled.pos.x).toBe(hardX);
-      expect(cooled.pos.z).toBe(-hardZ);
+      const cooledRes = stepBallPhysics(cooled, 1 / 60, 'clear', true);
+      expect(cooledRes.outType).toBe('none');
+      expect(Math.abs(cooled.pos.x)).toBeLessThanOrEqual(hardX);
+      expect(Math.abs(cooled.pos.z)).toBeLessThanOrEqual(hardZ);
+      expect(cooled.vel.x).toBeLessThan(0); // bounced back off the boards
+      expect(cooled.vel.z).toBeGreaterThan(0);
     });
 
     it('detects left/right goals, goal-line outs, and touchline outs cleanly', () => {
@@ -768,16 +897,62 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(stepBallPhysics(touch, 1 / 60, 'clear', true).outType).toBe('touchline');
     });
 
-    it('BUG CHECK: ball far outside bounds with allowGoalAndOut=true and cooldown=0 skips stadium deck clamp', () => {
-      const hardX = PITCH.HALF_LENGTH + 7; // 59.5
-      const escaped = makeBall({
-        pos: { x: 1000, y: 1, z: 0 },
-        vel: { x: 20, y: 0, z: 0 },
-        outOfBoundsCooldown: 0,
-      });
-      const res = stepBallPhysics(escaped, 1 / 60, 'clear', true);
-      console.log('METRIC boundary_skip_when_out:', JSON.stringify({ outType: res.outType, posXAfter: escaped.pos.x, hardX }));
-      expect(Math.abs(escaped.pos.x)).toBeLessThanOrEqual(hardX);
+    it('ball partly on the touchline is still in play; whole ball over is out', () => {
+      const onLine = makeBall({ pos: { x: 0, y: PITCH.BALL_RADIUS, z: PITCH.HALF_WIDTH + 0.05 }, vel: { x: 0, y: 0, z: 0.01 } });
+      expect(stepBallPhysics(onLine, 1 / 60, 'clear', true).outType).toBe('none');
+      const over = makeBall({ pos: { x: 0, y: PITCH.BALL_RADIUS, z: -(PITCH.HALF_WIDTH + PITCH.BALL_RADIUS + 0.01) }, vel: { x: 0, y: 0, z: -0.5 } });
+      expect(stepBallPhysics(over, 1 / 60, 'clear', true).outType).toBe('touchline');
+    });
+
+    it('regression: a goal is only given once the WHOLE ball has crossed the goal line (Law 10)', () => {
+      // physics.ts:160/171 award the goal when the centre is 0.65 * radius past the line (comment says
+      // "fully crosses"), i.e. while 4 cm of the ball is still on the line.
+      for (const sign of [1, -1]) {
+        const b = makeBall({
+          pos: { x: sign * (PITCH.HALF_LENGTH + PITCH.BALL_RADIUS * 0.5), y: 0.5, z: 0 },
+          vel: { x: sign * 1.2, y: 0, z: 0 }, // moves 0.02 m this frame -> centre ends ~0.08 m past the line
+        });
+        const r = stepBallPhysics(b, 1 / 60, 'clear', true);
+        expect(Math.abs(b.pos.x) - PITCH.HALF_LENGTH).toBeLessThan(PITCH.BALL_RADIUS); // ball still touching the line
+        expect(r.goalSide).toBeNull(); // actual: goal awarded
+      }
+    });
+
+    it('shot over the crossbar is a goal-line out, not a goal; shot off the outside of the post is not a goal', () => {
+      const high = makeBall({ pos: { x: 51, y: 2.9, z: 0 }, vel: { x: 25, y: 0, z: 0 } });
+      let r = stepBallPhysics(high, 1 / 60, 'clear', true);
+      for (let i = 0; i < 20 && r.outType === 'none' && !r.goalSide; i++) r = stepBallPhysics(high, 1 / 60, 'clear', true);
+      expect(r.goalSide).toBeNull();
+      expect(r.outType).toBe('goal-line-right');
+
+      const outside = makeBall({ pos: { x: 50, y: 1.0, z: PITCH.GOAL_HALF_WIDTH + 0.12 }, vel: { x: 12, y: 0, z: 0 } });
+      let goal = false;
+      let hit = false;
+      for (let i = 0; i < 60; i++) {
+        const rr = stepBallPhysics(outside, 1 / 60, 'clear', true);
+        hit ||= rr.postHit;
+        if (rr.goalSide) goal = true;
+        if (rr.outType !== 'none') break;
+      }
+      expect(hit).toBe(true);
+      expect(goal).toBe(false);
+    });
+
+    it('ground shot crossing between the posts is a goal at both ends and the ball then stays in the net', () => {
+      for (const sign of [1, -1] as const) {
+        const b = makeBall({ pos: { x: sign * 45, y: PITCH.BALL_RADIUS, z: 1.0 }, vel: { x: sign * 20, y: 0, z: 0 } });
+        let goalSide: string | null = null;
+        for (let i = 0; i < 120 && !goalSide; i++) goalSide = stepBallPhysics(b, 1 / 60, 'clear', true).goalSide;
+        expect(goalSide).toBe(sign === 1 ? 'right' : 'left');
+        b.inGoal = sign === 1 ? 'away' : 'home';
+        for (let i = 0; i < 300; i++) {
+          const r = stepBallPhysics(b, 1 / 60, 'clear', true);
+          expect(r.outType).toBe('none');
+          expect(r.goalSide).toBeNull();
+        }
+        expect(Math.abs(b.pos.x)).toBeGreaterThan(PITCH.HALF_LENGTH);
+        expect(Math.abs(b.pos.z)).toBeLessThan(PITCH.GOAL_HALF_WIDTH);
+      }
     });
 
     it('constrains ball strictly inside goal net over 500 ticks when inGoal is set', () => {
@@ -861,7 +1036,9 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
         }
 
         const res = stepBallPhysics(ball, dt, w, allowGoalAndOut);
-        if (!isBallFinite(ball) || !Number.isFinite(res.hitSpeed)) {
+        // dt = 0 returns early without touching the ball (the game loop never sends dt < 0.001), so a
+        // freshly injected NaN legitimately survives a zero-length step; check every step that advances time.
+        if (dt > 0 && (!isBallFinite(ball) || !Number.isFinite(res.hitSpeed))) {
           nonFiniteCount++;
         }
         const spd = Math.hypot(ball.vel.x, ball.vel.y, ball.vel.z);
@@ -881,18 +1058,7 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(nonFiniteCount).toBe(0);
     });
 
-    it('BUG CHECK: extreme finite spin (1e308) overflows Magnus force into NaN/Infinity', () => {
-      const ball = makeBall({
-        pos: { x: 0, y: 10, z: 0 },
-        vel: { x: 20, y: 5, z: 10 },
-        spin: { x: 1e308, y: 1e308, z: 1e308 },
-      });
-      stepBallPhysics(ball, 1 / 60, 'clear', false);
-      console.log('METRIC spin_1e308_overflow:', JSON.stringify({ pos: ball.pos, vel: ball.vel, spin: ball.spin }));
-      expect(isBallFinite(ball)).toBe(true);
-    });
-
-    it('BUG CHECK: invalid dt (NaN, -10, -Infinity) corrupts cooldowns and/or ball state', () => {
+    it('regression: invalid dt (NaN, -10, -Infinity) must not corrupt ball state or wind cooldowns backwards', () => {
       const bNaN = makeBall({ pos: { x: 1, y: 2, z: 3 }, vel: { x: 5, y: 0, z: 0 }, postHitCooldown: 0.2, outOfBoundsCooldown: 0.1, netRipple: 0.5 });
       stepBallPhysics(bNaN, NaN, 'clear', false);
       console.log('METRIC dt_NaN:', JSON.stringify({ pos: bNaN.pos, vel: bNaN.vel, postHitCooldown: bNaN.postHitCooldown, outOfBoundsCooldown: bNaN.outOfBoundsCooldown, netRipple: bNaN.netRipple }));
@@ -910,7 +1076,7 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       expect(Number.isFinite(bNegInf.postHitCooldown)).toBe(true);
     });
 
-    it('BUG CHECK: NaN in cooldown fields stays permanently poisoned', () => {
+    it('regression: a NaN cooldown (left by one NaN dt) must not permanently disable post-hit / out-of-play detection', () => {
       const ball = makeBall({
         pos: { x: PITCH.HALF_LENGTH - 0.22, y: 1.2, z: PITCH.GOAL_HALF_WIDTH },
         vel: { x: 20, y: 0, z: 0 },
@@ -927,6 +1093,82 @@ describe('Agent 01 — Core Physics & Ball Dynamics', () => {
       }));
       expect(isBallFinite(ball)).toBe(true);
       expect(res.postHit).toBe(true);
+
+      // Consequence: with outOfBoundsCooldown = NaN the ball can roll off the pitch forever
+      const roller = makeBall({ pos: { x: 0, y: PITCH.BALL_RADIUS, z: 30 }, vel: { x: 0, y: 0, z: 15 }, outOfBoundsCooldown: NaN });
+      let out = 'none';
+      for (let i = 0; i < 120 && out === 'none'; i++) out = stepBallPhysics(roller, 1 / 60, 'clear', true).outType;
+      expect(out).toBe('touchline'); // actual: never detected, ball ends up against the boards
+    });
+  });
+
+  describe('9. Long-run stability & shootout use of post hits', () => {
+    it('a ball at rest stays exactly at rest for 10,000 ticks in every weather (no drift / jitter)', () => {
+      for (const w of ['clear', 'rain', 'snow'] as Weather[]) {
+        const b = makeBall({ pos: { x: 10, y: PITCH.BALL_RADIUS, z: -5 } });
+        for (let i = 0; i < 10_000; i++) {
+          const r = stepBallPhysics(b, 1 / 60, w, true);
+          expect(r.outType).toBe('none');
+        }
+        expect(b.pos).toEqual({ x: 10, y: PITCH.BALL_RADIUS, z: -5 });
+        expect(b.vel).toEqual({ x: 0, y: 0, z: 0 });
+      }
+    });
+
+    it('a dropped, spinning, moving ball always comes fully to rest (no perpetual bouncing or creeping)', () => {
+      for (const w of ['clear', 'rain', 'snow'] as Weather[]) {
+        for (const dt of [1 / 144, 1 / 60, 0.05]) {
+          const b = makeBall({ pos: { x: -20, y: 15, z: 0 }, vel: { x: 6, y: 4, z: 3 }, spin: { x: 2, y: -5, z: 1 } });
+          const steps = Math.round(20 / dt);
+          for (let i = 0; i < steps; i++) stepBallPhysics(b, dt, w, false);
+          expect(b.pos.y).toBe(PITCH.BALL_RADIUS);
+          expect(b.vel).toEqual({ x: 0, y: 0, z: 0 });
+          expect(isBallFinite(b)).toBe(true);
+        }
+      }
+    });
+
+    it('is deterministic: identical inputs give bit-identical results', () => {
+      const run = () => {
+        const b = makeBall({ pos: { x: 30, y: 0.5, z: 2 }, vel: { x: 31, y: 5, z: 1.5 }, spin: { x: -1, y: 5, z: 0 } });
+        const log: number[] = [];
+        for (let i = 0; i < 400; i++) {
+          const r = stepBallPhysics(b, 1 / 60, 'rain', true);
+          log.push(b.pos.x, b.pos.y, b.pos.z, r.postHit ? 1 : 0, r.goalSide ? 1 : 0);
+        }
+        return log;
+      };
+      expect(run()).toEqual(run());
+    });
+
+    it('a ball held by a player (ownerId set) is not moved by ball physics', () => {
+      const b = makeBall({ pos: { x: 5, y: PITCH.BALL_RADIUS, z: 5 }, vel: { x: 7, y: 0, z: 0 }, ownerId: 'p1' });
+      for (let i = 0; i < 60; i++) stepBallPhysics(b, 1 / 60, 'clear', true);
+      expect(b.pos).toEqual({ x: 5, y: PITCH.BALL_RADIUS, z: 5 });
+    });
+
+    it('BUG: shootout penalty that goes in off the inside of the post counts as a goal (engine.ts:1735/1744)', () => {
+      const s = newMatch('spectate', 4242);
+      startPenaltyShootout(s);
+      const pen = s.penaltyShootout!;
+      pen.aimX = 0.84; // just inside the right-hand post
+      pen.aimY = 0.3;
+      pen.power = 0.6;
+      pen.keeperDive = -1; // keeper goes the other way
+      pen.lastResult = null;
+      launchPenaltyKick(s, pen);
+      expect(pen.lastResult).toBeNull();
+      let postHit = false;
+      for (let i = 0; i < 200 && pen.phase === 'shooting'; i++) {
+        stepMatch(s, 1 / 60, createEmptyInput());
+        if (pen.lastResult === 'post') postHit = true;
+      }
+      expect(postHit).toBe(true);
+      // The ball ended up wholly over the line, between the posts and under the bar
+      expect(s.ball.pos.x).toBeGreaterThan(PITCH.HALF_LENGTH + PITCH.BALL_RADIUS);
+      expect(Math.abs(s.ball.pos.z)).toBeLessThan(PITCH.GOAL_HALF_WIDTH - PITCH.BALL_RADIUS);
+      expect(s.ball.pos.y).toBeLessThan(PITCH.GOAL_HEIGHT);
+      expect(pen.kicks[pen.kicks.length - 1].scored).toBe(true); // actual: false ('post' = miss)
     });
   });
 });

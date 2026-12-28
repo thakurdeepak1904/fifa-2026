@@ -63,16 +63,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <div className="panel">
           <h3 style={{ fontSize: 22, color: 'var(--gold)', marginBottom: 14 }}>Audio & Atmosphere</h3>
           <div className="field">
-            <label>Master Volume ({s.masterVolume}%)</label>
-            <input type="range" min={0} max={100} value={s.masterVolume} onChange={(e) => update({ masterVolume: Number(e.target.value) })} />
+            <label htmlFor="set-master-volume">Master Volume ({s.masterVolume}%)</label>
+            <input id="set-master-volume" type="range" min={0} max={100} value={s.masterVolume} onChange={(e) => update({ masterVolume: Number(e.target.value) })} />
           </div>
           <div className="field">
-            <label>Stadium Crowd Ambience ({s.crowdVolume}%)</label>
-            <input type="range" min={0} max={100} value={s.crowdVolume} onChange={(e) => update({ crowdVolume: Number(e.target.value) })} />
+            <label htmlFor="set-crowd-volume">Stadium Crowd Ambience ({s.crowdVolume}%)</label>
+            <input id="set-crowd-volume" type="range" min={0} max={100} value={s.crowdVolume} onChange={(e) => update({ crowdVolume: Number(e.target.value) })} />
           </div>
           <div className="field">
-            <label>SFX (Kicks, Whistles, Posts) ({s.sfxVolume}%)</label>
-            <input type="range" min={0} max={100} value={s.sfxVolume} onChange={(e) => update({ sfxVolume: Number(e.target.value) })} />
+            <label htmlFor="set-sfx-volume">SFX (Kicks, Whistles, Posts) ({s.sfxVolume}%)</label>
+            <input id="set-sfx-volume" type="range" min={0} max={100} value={s.sfxVolume} onChange={(e) => update({ sfxVolume: Number(e.target.value) })} />
           </div>
           <button className="btn btn-sm" onClick={() => soundEngine.playTrophyFanfare()}>Test Audio Fanfare</button>
 
@@ -95,8 +95,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <h3 style={{ fontSize: 22, color: 'var(--gold)', marginBottom: 14 }}>Gameplay Defaults</h3>
           <div className="grid-2" style={{ gap: 12 }}>
             <div className="field">
-              <label>Default Difficulty</label>
-              <select className="select" value={s.defaultDifficulty} onChange={(e) => update({ defaultDifficulty: e.target.value as GameSettings['defaultDifficulty'] })}>
+              <label htmlFor="set-default-difficulty">Default Difficulty</label>
+              <select id="set-default-difficulty" className="select" value={s.defaultDifficulty} onChange={(e) => update({ defaultDifficulty: e.target.value as GameSettings['defaultDifficulty'] })}>
                 <option value="amateur">Amateur</option>
                 <option value="semi-pro">Semi-Pro</option>
                 <option value="professional">Professional</option>
@@ -105,8 +105,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </select>
             </div>
             <div className="field">
-              <label>Default Half Length</label>
-              <select className="select" value={s.defaultHalfLength} onChange={(e) => update({ defaultHalfLength: Number(e.target.value) })}>
+              <label htmlFor="set-default-half">Default Half Length</label>
+              <select id="set-default-half" className="select" value={s.defaultHalfLength} onChange={(e) => update({ defaultHalfLength: Number(e.target.value) })}>
                 <option value={1}>1 Min</option>
                 <option value={2}>2 Min</option>
                 <option value={3}>3 Min</option>
@@ -115,8 +115,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </select>
             </div>
             <div className="field">
-              <label>Default Camera</label>
-              <select className="select" value={s.defaultCamera} onChange={(e) => update({ defaultCamera: e.target.value as GameSettings['defaultCamera'] })}>
+              <label htmlFor="set-default-camera">Default Camera</label>
+              <select id="set-default-camera" className="select" value={s.defaultCamera} onChange={(e) => update({ defaultCamera: e.target.value as GameSettings['defaultCamera'] })}>
                 <option value="tele">Tele Broadcast</option>
                 <option value="dynamic">Dynamic</option>
                 <option value="pro">Pro Chase</option>
@@ -124,23 +124,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </select>
             </div>
             <div className="field">
-              <label>Graphics Quality</label>
-              <select className="select" value={s.graphicsQuality} onChange={(e) => update({ graphicsQuality: e.target.value as GameSettings['graphicsQuality'] })}>
+              <label htmlFor="set-graphics">Graphics Quality</label>
+              <select id="set-graphics" className="select" value={s.graphicsQuality} onChange={(e) => update({ graphicsQuality: e.target.value as GameSettings['graphicsQuality'] })}>
                 <option value="low">Low (Fastest)</option>
                 <option value="medium">Medium</option>
                 <option value="high">High (Shadows & AA)</option>
               </select>
             </div>
             <div className="field">
-              <label>Control Scheme</label>
-              <select className="select" value={s.controlScheme} onChange={(e) => update({ controlScheme: e.target.value as GameSettings['controlScheme'] })}>
+              <label htmlFor="set-control-scheme">Control Scheme</label>
+              <select id="set-control-scheme" className="select" value={s.controlScheme} onChange={(e) => update({ controlScheme: e.target.value as GameSettings['controlScheme'] })}>
                 <option value="wasd">WASD / Arrows</option>
                 <option value="arrows">Arrow Keys Primary</option>
               </select>
             </div>
             <div className="field">
-              <label>Pass/Shot Assist</label>
-              <select className="select" value={s.assistLevel} onChange={(e) => update({ assistLevel: e.target.value as GameSettings['assistLevel'] })}>
+              <label htmlFor="set-assist">Pass/Shot Assist</label>
+              <select id="set-assist" className="select" value={s.assistLevel} onChange={(e) => update({ assistLevel: e.target.value as GameSettings['assistLevel'] })}>
                 <option value="assisted">Assisted</option>
                 <option value="semi">Semi-Assisted</option>
                 <option value="manual">Manual</option>
@@ -186,6 +186,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <button
             className="btn btn-danger"
             onClick={() => {
+              if (!window.confirm('Reset ALL saved data (settings, tournament, career, squads, high scores)? This cannot be undone.')) return;
               onResetAll();
               onNotify('All saved data reset to defaults.');
             }}

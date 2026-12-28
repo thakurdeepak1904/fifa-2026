@@ -1,6 +1,60 @@
 import { CareerFixture, CareerState, GroupStandingRow, MatchResultSummary, PlayerData, Position, SubPosition, TeamData } from '../game/types';
 import { CLUB_TEAMS, cloneTeam, getTeamById } from '../data/teams';
 import { simulateFullMatchFast } from '../game/engine';
+import { isOwnGoal, normalizeScorerId } from './tournament';
+
+/** Board target: the league position the objective asks for. */
+function objectiveForOvr(ovr: number): string {
+  return ovr >= 87 ? 'Win the Super League title' : ovr >= 84 ? 'Finish in the Top 3' : 'Finish in the Top 5';
+}
+
+/** Parses the target rank from the objective text (works for saves made before it was evaluated). */
+function objectiveTargetRank(objective: string): number {
+  if (/win/i.test(objective)) return 1;
+  const m = objective.match(/top\s*(\d+)/i);
+  return m ? Number(m[1]) : 5;
+}
+
+/** Lowest free shirt number from `pref` upwards (wrapping to 2 after 99). */
+function freeShirt(team: TeamData, pref: number): number {
+  const used = new Set(team.players.map((p) => p.shirtNumber));
+  let n = pref;
+  for (let guard = 0; guard < 100 && used.has(n); guard++) n = n >= 99 ? 2 : n + 1;
+  return n;
+}
+
+/**
+ * Removes a departing player from the lineup. The engine maps startingIds[i] to formation slot i,
+ * so the other starters keep their slots and the free slot is filled by the best positional match on the bench.
+ */
+function removeFromLineup(team: TeamData, removed: PlayerData): void {
+  const slot = team.startingIds.indexOf(removed.id);
+  team.benchIds = team.benchIds.filter((id) => id !== removed.id);
+  if (slot < 0) return;
+  const bench = team.benchIds
+    .map((id) => team.players.find((p) => p.id === id))
+    .filter((p): p is PlayerData => !!p);
+  const sub =
+    bench.find((p) => p.subPosition === removed.subPosition) ||
+    bench.find((p) => p.position === removed.position) ||
+    bench.find((p) => (removed.position === 'GK') === (p.position === 'GK')) ||
+    bench[0];
+  if (sub) {
+    team.startingIds[slot] = sub.id;
+    team.benchIds = team.benchIds.filter((id) => id !== sub.id);
+  } else {
+    team.startingIds.splice(slot, 1);
+  }
+}
+
+/** Reassigns captain / set-piece roles held by a player who left the club. */
+function reassignRoles(team: TeamData, playerId: string): void {
+  if (team.startingIds.length === 0) return;
+  if (team.captainId === playerId) team.captainId = team.startingIds[0];
+  if (team.penaltyTakerId === playerId) team.penaltyTakerId = team.startingIds[team.startingIds.length - 1];
+  if (team.freeKickTakerId === playerId) team.freeKickTakerId = team.startingIds[0];
+  if (team.cornerTakerId === playerId) team.cornerTakerId = team.startingIds[0];
+}
 
 function buildRoundRobinFixtures(teamIds: string[]): CareerFixture[] {
   const teams = [...teamIds];
@@ -100,7 +154,7 @@ export function createCareer(userTeamId: string, managerName = 'Manager'): Caree
   }
 
   const userTeam = customTeams[userTeamId];
-  const objective = userTeam.ovr >= 87 ? 'Win the Super League title' : userTeam.ovr >= 84 ? 'Finish in the Top 3' : 'Finish in the Top 5';
+  const objective = objectiveForOvr(userTeam.ovr);
 
   return {
     id: `career_${Date.now()}`,
@@ -203,10 +257,12 @@ export function applyCareerMatchResult(career: CareerState, fixtureId: string, s
 
   // Top scorers
   for (const sc of summary.scorers) {
+    if (isOwnGoal(sc)) continue; // own goals never count toward the top-scorer table
     const teamId = sc.team === 'home' ? fix.homeTeamId : fix.awayTeamId;
-    const key = sc.playerId || `${teamId}_${sc.playerName}`;
+    const playerId = normalizeScorerId(sc.playerId || '');
+    const key = playerId || `${teamId}_${sc.playerName}`;
     if (!next.topScorers[key]) {
-      next.topScorers[key] = { playerId: sc.playerId, name: sc.playerName, teamId, goals: 0 };
+      next.topScorers[key] = { playerId, name: sc.playerName, teamId, goals: 0 };
     }
     next.topScorers[key].goals += 1;
   }
@@ -235,6 +291,8 @@ export function applyCareerMatchResult(career: CareerState, fixtureId: string, s
     if (next.currentMatchday < maxMd) {
       next.currentMatchday += 1;
       next.trainingEnergy = 3; // Reset weekly training energy
+      // Weekly recovery so starters are not pinned at the fitness floor all season
+      for (const p of next.customTeams[next.teamId]?.players ?? []) p.fitness = Math.min(100, p.fitness + 7);
     } else {
       next.seasonComplete = true;
       const table = computeCareerStandings(next);
@@ -243,14 +301,20 @@ export function applyCareerMatchResult(career: CareerState, fixtureId: string, s
         next.trophies.push(`Season ${next.season} Super League Champions`);
         next.budget += 45;
       }
+      // Board review of the season objective
+      const objectiveMet = userRank <= objectiveTargetRank(next.objective);
+      next.managerRating = Math.max(30, Math.min(100, next.managerRating + (objectiveMet ? 10 : -10)));
+      const verdict = objectiveMet
+        ? `Objective met: ${next.objective}. The board is delighted (manager rating ${next.managerRating}).`
+        : `Objective failed: ${next.objective}. The board expects better next season (manager rating ${next.managerRating}).`;
       next.inbox.unshift({
         id: `ib_end_s${next.season}`,
         date: `End of Season ${next.season}`,
         from: 'Board of Directors',
         subject: userRank === 1 ? 'CHAMPIONS!' : `Season ${next.season} Complete — Rank #${userRank}`,
-        body: userRank === 1
+        body: (userRank === 1
           ? `Incredible work! You lifted the Super League trophy and earned a €45M bonus budget for Season ${next.season + 1}.`
-          : `You finished #${userRank} in Season ${next.season}. Prepare the squad for next campaign!`,
+          : `You finished #${userRank} in Season ${next.season}. Prepare the squad for next campaign!`) + ` ${verdict}`,
         read: false,
         type: 'board',
       });
@@ -304,14 +368,12 @@ export function buyPlayerTransfer(
   const idx = fT.players.findIndex((p) => p.id === playerId);
   const [moved] = fT.players.splice(idx, 1);
 
-  fT.startingIds = fT.startingIds.filter((id) => id !== playerId);
-  fT.benchIds = fT.benchIds.filter((id) => id !== playerId);
-  if (fT.startingIds.length < 11 && fT.benchIds.length > 0) {
-    fT.startingIds.push(fT.benchIds.shift()!);
-  }
+  removeFromLineup(fT, moved);
+  reassignRoles(fT, playerId);
 
   moved.morale = 88;
   moved.fitness = 98;
+  moved.shirtNumber = freeShirt(uT, moved.shirtNumber);
   uT.players.push(moved);
   uT.benchIds.push(moved.id);
   next.budget = Math.round((next.budget - moved.value) * 10) / 10;
@@ -350,7 +412,10 @@ export function sellPlayerTransfer(
   const player = userTeam.players.find((p) => p.id === playerId);
   if (!player) return { ok: false, error: 'Player not found.' };
 
-  const buyers = career.leagueTeamIds.filter((id) => id !== career.teamId);
+  const buyers = career.leagueTeamIds.filter(
+    (id) => id !== career.teamId && (career.customTeams[id]?.players.length ?? 26) < 26,
+  );
+  if (buyers.length === 0) return { ok: false, error: 'No club can take this player right now (all squads are full).' };
   const buyerId = buyers[Math.floor(Math.random() * buyers.length)];
 
   const next: CareerState = JSON.parse(JSON.stringify(career));
@@ -359,18 +424,10 @@ export function sellPlayerTransfer(
   const idx = uT.players.findIndex((p) => p.id === playerId);
   const [moved] = uT.players.splice(idx, 1);
 
-  uT.startingIds = uT.startingIds.filter((id) => id !== playerId);
-  uT.benchIds = uT.benchIds.filter((id) => id !== playerId);
-  if (uT.startingIds.length < 11 && uT.benchIds.length > 0) {
-    uT.startingIds.push(uT.benchIds.shift()!);
-  }
-  if (uT.players.length > 0) {
-    if (uT.captainId === playerId) uT.captainId = uT.startingIds[0];
-    if (uT.penaltyTakerId === playerId) uT.penaltyTakerId = uT.startingIds[uT.startingIds.length - 1];
-    if (uT.freeKickTakerId === playerId) uT.freeKickTakerId = uT.startingIds[0];
-    if (uT.cornerTakerId === playerId) uT.cornerTakerId = uT.startingIds[0];
-  }
+  removeFromLineup(uT, moved);
+  reassignRoles(uT, playerId);
 
+  moved.shirtNumber = freeShirt(bT, moved.shirtNumber);
   bT.players.push(moved);
   bT.benchIds.push(moved.id);
   const fee = Math.round(moved.value * 0.95 * 10) / 10;
@@ -397,6 +454,43 @@ export function sellPlayerTransfer(
     type: 'transfer',
   });
 
+  return { ok: true, career: next };
+}
+
+/** Lineup edit for the user's career club (12-7). Slot 0 must be a goalkeeper; ids must belong to the club. */
+export function setCareerLineup(
+  career: CareerState,
+  lineup: {
+    startingIds: string[];
+    benchIds?: string[];
+    captainId?: string;
+    penaltyTakerId?: string;
+    freeKickTakerId?: string;
+    cornerTakerId?: string;
+  },
+): { ok: true; career: CareerState } | { ok: false; error: string } {
+  const team = career.customTeams[career.teamId];
+  if (!team) return { ok: false, error: 'Club not found.' };
+  const ids = new Set(team.players.map((p) => p.id));
+  const starting = lineup.startingIds;
+  if (starting.length !== 11 || new Set(starting).size !== 11) return { ok: false, error: 'Pick exactly 11 different starters.' };
+  if (starting.some((id) => !ids.has(id))) return { ok: false, error: 'Every starter must belong to your club.' };
+  if (team.players.find((p) => p.id === starting[0])?.position !== 'GK') return { ok: false, error: 'The first starter must be a goalkeeper.' };
+  const bench = (lineup.benchIds ?? team.players.map((p) => p.id).filter((id) => !starting.includes(id))).filter(
+    (id, i, arr) => ids.has(id) && !starting.includes(id) && arr.indexOf(id) === i,
+  );
+
+  const next: CareerState = JSON.parse(JSON.stringify(career));
+  const t = next.customTeams[next.teamId];
+  t.startingIds = [...starting];
+  t.benchIds = bench;
+  const pick = (id: string | undefined, current: string, fallback: string) =>
+    id && ids.has(id) ? id : ids.has(current) ? current : fallback;
+  t.captainId = pick(lineup.captainId, t.captainId, starting[0]);
+  t.penaltyTakerId = pick(lineup.penaltyTakerId, t.penaltyTakerId, starting[10]);
+  t.freeKickTakerId = pick(lineup.freeKickTakerId, t.freeKickTakerId, starting[0]);
+  t.cornerTakerId = pick(lineup.cornerTakerId, t.cornerTakerId, starting[0]);
+  recalcTeamRatings(t);
   return { ok: true, career: next };
 }
 
@@ -446,6 +540,7 @@ export function promoteYouthProspect(
   const idx = next.youthProspects.findIndex((y) => y.id === prospectId);
   if (idx < 0) return { ok: false, error: 'Prospect not found.' };
   const [prospect] = next.youthProspects.splice(idx, 1);
+  prospect.shirtNumber = freeShirt(uT, prospect.shirtNumber);
   uT.players.push(prospect);
   uT.benchIds.push(prospect.id);
   next.inbox.unshift({
@@ -479,12 +574,14 @@ export function startNextCareerSeason(career: CareerState): CareerState {
     }
     recalcTeamRatings(t);
   }
+  const userTeam = next.customTeams[next.teamId];
+  if (userTeam) next.objective = objectiveForOvr(userTeam.ovr);
   next.inbox.unshift({
     id: `ib_s${next.season}`,
     date: 'Week 1',
     from: 'Board of Directors',
     subject: `Season ${next.season} Begins`,
-    body: `€35M fresh investment has been added to your budget (Total: €${next.budget}M). Good luck!`,
+    body: `€35M fresh investment has been added to your budget (Total: €${next.budget}M). Season ${next.season} objective: ${next.objective}. Good luck!`,
     read: false,
     type: 'board',
   });

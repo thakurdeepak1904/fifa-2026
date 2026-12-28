@@ -158,6 +158,10 @@ export interface BallState {
   netRipplePoint: Vec3;
   outOfBoundsCooldown: number;
   postHitCooldown: number;
+  /** The keeper has already had his (single) save attempt at the current shot/kick. */
+  saveRolled?: boolean;
+  /** undefined = the current loose ball does not come from a shot; otherwise whether that shot was counted on target. */
+  lastShotOnTarget?: boolean;
 }
 
 export interface PlayerMatchStats {
@@ -291,6 +295,7 @@ export interface ReplayFrame {
     action: PlayerState['action'];
     animPhase: number;
     redCarded: boolean;
+    subbedOut?: boolean;
   }>;
 }
 
@@ -376,6 +381,13 @@ export interface MatchState {
   replayPlaybackIndex: number;
   replayReturnPhase: MatchPhase;
   replayFrameTimer: number;
+  /** State saved by startInstantReplay (when not returning to a fresh kickoff) and restored when the replay ends. */
+  replayResume?: {
+    setPiece: SetPieceState | null;
+    penaltyShootout: PenaltyShootoutState | null;
+    ball: BallState;
+    phaseTimer: number;
+  } | null;
   rngState: number;
   tickCount: number;
   lastGoalScorerId: string | null;
@@ -391,7 +403,7 @@ export interface MatchResultSummary {
   homePenScore?: number;
   awayPenScore?: number;
   winner: 'home' | 'away' | 'draw';
-  scorers: Array<{ team: 'home' | 'away'; playerId: string; playerName: string; minute: number }>;
+  scorers: Array<{ team: 'home' | 'away'; playerId: string; playerName: string; minute: number; ownGoal?: boolean }>;
   stats: { home: TeamMatchStats; away: TeamMatchStats };
   motmPlayerId: string;
   motmName: string;
@@ -414,7 +426,7 @@ export interface TournamentMatch {
   awayPen?: number;
   played: boolean;
   winnerId?: string;
-  scorers?: Array<{ team: 'home' | 'away'; playerId: string; playerName: string; minute: number }>;
+  scorers?: Array<{ team: 'home' | 'away'; playerId: string; playerName: string; minute: number; ownGoal?: boolean }>;
 }
 
 export interface GroupStandingRow {

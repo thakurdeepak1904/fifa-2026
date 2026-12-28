@@ -17,6 +17,8 @@ function shuffle<T>(items: T[], seed: number): T[] {
 }
 
 export function createTournament(userTeamId: string, format: 16 | 32 = 16, seed = Date.now()): TournamentState {
+  // getTeamById falls back to TEAMS[0] for unknown ids, which would put that team in two groups.
+  if (!NATIONAL_TEAMS.some((t) => t.id === userTeamId)) throw new Error(`Unknown national team: ${userTeamId}`);
   const pool = [...NATIONAL_TEAMS].sort((a, b) => b.ovr - a.ovr);
   const selectedIds: string[] = [userTeamId];
   for (const t of pool) {
@@ -118,28 +120,56 @@ export function computeGroupStandings(tournament: TournamentState, groupName: st
     r.gd = r.gf - r.ga;
   }
 
-  // Head-to-head tiebreaker helper
-  const h2hPoints = (teamA: string, teamB: string): number => {
-    const match = groupMatches.find(
-      (m) => (m.homeTeamId === teamA && m.awayTeamId === teamB) || (m.homeTeamId === teamB && m.awayTeamId === teamA),
-    );
-    if (!match) return 0;
-    const hs = match.homeScore ?? 0;
-    const as = match.awayScore ?? 0;
-    if (hs === as) return 0;
-    const winner = hs > as ? match.homeTeamId : match.awayTeamId;
-    return winner === teamA ? 1 : -1;
-  };
-
-  return Object.values(rows).sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points;
-    if (b.gd !== a.gd) return b.gd - a.gd;
-    if (b.gf !== a.gf) return b.gf - a.gf;
-    const h2h = h2hPoints(b.teamId, a.teamId);
-    if (h2h !== 0) return h2h;
-    return getTeamById(b.teamId).ovr - getTeamById(a.teamId).ovr;
-  });
+  // Ties on points, GD and GF are broken by a head-to-head mini-league among ALL tied teams
+  // (points, GD, GF in matches between them), then OVR, then id. Grouping tied teams first keeps
+  // the order transitive, so the table no longer depends on the group's listing order.
+  const base = Object.values(rows).sort((a, b) => b.points - a.points || b.gd - a.gd || b.gf - a.gf);
+  const out: GroupStandingRow[] = [];
+  for (let i = 0; i < base.length; ) {
+    let j = i + 1;
+    while (j < base.length && base[j].points === base[i].points && base[j].gd === base[i].gd && base[j].gf === base[i].gf) j++;
+    const cluster = base.slice(i, j);
+    if (cluster.length > 1) {
+      const ids = new Set(cluster.map((r) => r.teamId));
+      const mini: Record<string, { pts: number; gd: number; gf: number }> = {};
+      for (const id of ids) mini[id] = { pts: 0, gd: 0, gf: 0 };
+      for (const m of groupMatches) {
+        if (!ids.has(m.homeTeamId) || !ids.has(m.awayTeamId)) continue;
+        const hs = m.homeScore ?? 0;
+        const as = m.awayScore ?? 0;
+        mini[m.homeTeamId].gf += hs;
+        mini[m.awayTeamId].gf += as;
+        mini[m.homeTeamId].gd += hs - as;
+        mini[m.awayTeamId].gd += as - hs;
+        if (hs > as) mini[m.homeTeamId].pts += 3;
+        else if (as > hs) mini[m.awayTeamId].pts += 3;
+        else {
+          mini[m.homeTeamId].pts += 1;
+          mini[m.awayTeamId].pts += 1;
+        }
+      }
+      cluster.sort(
+        (a, b) =>
+          mini[b.teamId].pts - mini[a.teamId].pts ||
+          mini[b.teamId].gd - mini[a.teamId].gd ||
+          mini[b.teamId].gf - mini[a.teamId].gf ||
+          getTeamById(b.teamId).ovr - getTeamById(a.teamId).ovr ||
+          a.teamId.localeCompare(b.teamId),
+      );
+    }
+    out.push(...cluster);
+    i = j;
+  }
+  return out;
 }
+
+/** Scorer ids are plain squad ids; strip a legacy live-match "home_"/"away_" prefix so old saves line up. */
+export function normalizeScorerId(playerId: string): string {
+  return playerId.replace(/^(home|away)_/, '');
+}
+
+/** Own goals carry ownGoal: true (team = side credited with the goal). */
+export const isOwnGoal = (sc: { playerId: string; ownGoal?: boolean }): boolean => sc.ownGoal === true;
 
 export function applyTournamentResult(
   tournament: TournamentState,
@@ -155,7 +185,7 @@ export function applyTournamentResult(
   match.awayScore = summary.awayScore;
   match.homePen = summary.homePenScore;
   match.awayPen = summary.awayPenScore;
-  match.scorers = summary.scorers;
+  match.scorers = summary.scorers.map((sc) => ({ ...sc, playerId: normalizeScorerId(sc.playerId || '') }));
 
   if (match.stage !== 'group') {
     if (summary.winner === 'home') match.winnerId = match.homeTeamId;
@@ -165,10 +195,13 @@ export function applyTournamentResult(
 
   // Track scorers & clean sheets
   for (const sc of summary.scorers) {
+    // Own goals stay in the match's scorer list but never count toward the Golden Boot.
+    if (isOwnGoal(sc)) continue;
     const teamId = sc.team === 'home' ? match.homeTeamId : match.awayTeamId;
-    const key = sc.playerId || `${teamId}_${sc.playerName}`;
+    const playerId = normalizeScorerId(sc.playerId || '');
+    const key = playerId || `${teamId}_${sc.playerName}`;
     if (!next.topScorers[key]) {
-      next.topScorers[key] = { playerId: sc.playerId, name: sc.playerName, teamId, goals: 0 };
+      next.topScorers[key] = { playerId, name: sc.playerName, teamId, goals: 0 };
     }
     next.topScorers[key].goals += 1;
   }
@@ -200,9 +233,13 @@ export function simulateTournamentMatch(tournament: TournamentState, matchId: st
   return applyTournamentResult(tournament, matchId, summary);
 }
 
+// The third-place match is played alongside the final, so it belongs to the 'final' stage for the sim buttons.
+const inCurrentStage = (m: TournamentMatch, stage: TournamentState['currentStage']): boolean =>
+  m.stage === stage || (stage === 'final' && m.stage === 'third');
+
 export function simulateCurrentStageOthers(tournament: TournamentState): TournamentState {
   let state = tournament;
-  const pending = state.matches.filter((m) => m.stage === state.currentStage && !m.played && m.homeTeamId !== state.userTeamId && m.awayTeamId !== state.userTeamId);
+  const pending = state.matches.filter((m) => inCurrentStage(m, state.currentStage) && !m.played && m.homeTeamId !== state.userTeamId && m.awayTeamId !== state.userTeamId);
   for (const m of pending) {
     state = simulateTournamentMatch(state, m.id);
   }
@@ -212,7 +249,7 @@ export function simulateCurrentStageOthers(tournament: TournamentState): Tournam
 export function simulateAllPendingInStage(tournament: TournamentState): TournamentState {
   let state = tournament;
   const stage = state.currentStage;
-  const pending = state.matches.filter((m) => m.stage === stage && !m.played);
+  const pending = state.matches.filter((m) => inCurrentStage(m, stage) && !m.played);
   for (const m of pending) {
     state = simulateTournamentMatch(state, m.id);
   }

@@ -126,6 +126,31 @@ function getOpponent(team: 'home' | 'away'): 'home' | 'away' {
   return team === 'home' ? 'away' : 'home';
 }
 
+/** Match-clock seconds per real second (the clock is compressed to halfLengthMinutes). */
+function matchTimeScale(state: MatchState): number {
+  return (45 * 60) / Math.max(20, state.settings.halfLengthMinutes * 60);
+}
+
+/** The team that conceded the most recent goal (goal events always carry the scoring team). */
+function concedingTeamOfLastGoal(state: MatchState): 'home' | 'away' {
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    const e = state.events[i];
+    if (e.type === 'goal' || e.type === 'own-goal' || e.type === 'penalty-goal') return getOpponent(e.team);
+  }
+  return 'away';
+}
+
+/** Match-clock second at which the current period ends (including stoppage time). */
+export function getPeriodEndSeconds(state: MatchState): number {
+  return state.period === 1
+    ? (45 + Math.ceil(state.stoppageMinutes)) * 60
+    : state.period === 2
+    ? (90 + Math.ceil(state.stoppageMinutes)) * 60
+    : state.period === 3
+    ? (105 + Math.ceil(state.stoppageMinutes * 0.5)) * 60
+    : (120 + Math.ceil(state.stoppageMinutes * 0.5)) * 60;
+}
+
 function getTeamTactics(state: MatchState, team: 'home' | 'away'): TeamTactics {
   return team === 'home' ? state.homeTactics : state.awayTactics;
 }
@@ -203,7 +228,7 @@ function getKickoffAnchor(state: MatchState, team: 'home' | 'away', slotIndex: n
   if (isKickingTeam && slotIndex === 10) {
     return { x: -dir * 2.2, y: 0, z: 3.2 };
   }
-  if (d < 2.2) {
+  if (isKickingTeam && d < 2.2) {
     x = -dir * 3.0;
   }
   return { x, y: 0, z };
@@ -375,9 +400,8 @@ function getGK(state: MatchState, team: 'home' | 'away'): PlayerState | undefine
 }
 
 function releaseBall(state: MatchState, p?: PlayerState): void {
-  if (p) {
-    p.hasBall = false;
-  } else if (state.ball.ownerId) {
+  if (p) p.hasBall = false;
+  if (state.ball.ownerId) {
     const prev = findPlayer(state, state.ball.ownerId);
     if (prev) prev.hasBall = false;
   }
@@ -390,6 +414,17 @@ function giveBall(state: MatchState, p: PlayerState): void {
     const prev = findPlayer(state, state.ball.ownerId);
     if (prev) prev.hasBall = false;
   }
+  // Possession won by the other team: forget the previous pass (no stale completion / assist)
+  if (state.ball.lastPasserId) {
+    const passer = findPlayer(state, state.ball.lastPasserId);
+    if (!passer || passer.team !== p.team) {
+      state.ball.lastPasserId = null;
+      state.ball.lastPasserTeam = null;
+    }
+  }
+  // Someone has the ball under control: the offside phase of the last kick is over
+  state.ball.offsideSnapshot = {};
+  state.ball.lastShotOnTarget = undefined;
   state.ball.ownerId = p.id;
   state.ball.inGoal = null;
   p.hasBall = true;
@@ -460,6 +495,8 @@ export function setupKickoff(state: MatchState, kickingTeam: 'home' | 'away'): v
   state.ball.outOfBoundsCooldown = 0.25;
   state.ball.lastPasserTeam = null;
   state.ball.lastPasserId = null;
+  state.ball.lastShotOnTarget = undefined;
+  state.ball.saveRolled = false;
   state.chargePower = 0;
 
   for (const side of ['home', 'away'] as const) {
@@ -478,6 +515,10 @@ export function setupKickoff(state: MatchState, kickingTeam: 'home' | 'away'): v
   }
 
   const taker = pickTaker(state, kickingTeam, 'kickoff');
+  // make sure the taker stands at the ball even if the usual slot-9 player is missing
+  taker.pos = { x: -getAttackDir(state, kickingTeam) * 0.8, y: 0, z: 0.1 };
+  // footage from before the restart must not show up in the next goal's replay
+  state.replayBuffer.length = 0;
   state.phase = 'kickoff';
   state.phaseTimer = 1.0;
   state.setPiece = {
@@ -503,7 +544,9 @@ function pickTaker(state: MatchState, team: 'home' | 'away', type: SetPieceType,
   if (type === 'goal-kick') return getGK(state, team) || list[0];
   if (type === 'kickoff') {
     const outfield = list.filter((p) => p.assignedPosition !== 'GK');
-    return outfield[outfield.length - 1] || list[0];
+    if (outfield.length === 0) return list[0];
+    // the player standing nearest the centre spot takes it
+    return outfield.reduce((best, p) => (Math.hypot(p.pos.x, p.pos.z) < Math.hypot(best.pos.x, best.pos.z) ? p : best));
   }
   if (type === 'penalty') {
     const designated = list.find((p) => p.data.id === td.penaltyTakerId);
@@ -556,6 +599,10 @@ export function triggerSetPiece(state: MatchState, type: SetPieceType, team: 'ho
   state.ball.spin = { x: 0, y: 0, z: 0 };
   state.ball.offsideSnapshot = {};
   state.ball.outOfBoundsCooldown = 0.5;
+  state.ball.lastPasserId = null;
+  state.ball.lastPasserTeam = null;
+  state.ball.lastShotOnTarget = undefined;
+  state.ball.saveRolled = false;
   state.chargePower = 0;
 
   const taker = pickTaker(state, team, type, safeSpot);
@@ -579,7 +626,7 @@ export function triggerSetPiece(state: MatchState, type: SetPieceType, team: 'ho
       } else {
         // Place outside penalty box
         const idx = p.slotIndex;
-        const spreadZ = ((idx % 5) - 2) * 5.2;
+        const spreadZ = ((idx % 10) - 4.5) * 2.6;
         p.pos = { x: safeSpot.x - dir * (9.5 + (p.team === opp ? 0.5 : 2.0)), y: 0, z: spreadZ };
         p.facing = dir === 1 ? 0 : Math.PI;
       }
@@ -621,7 +668,21 @@ export function triggerSetPiece(state: MatchState, type: SetPieceType, team: 'ho
           y: 0,
           z: clamp(safeSpot.z + Math.sin(ang) * (minDist + 0.8), -PITCH.HALF_WIDTH + 1, PITCH.HALF_WIDTH - 1),
         };
+        // near a corner the clamp can pull the player back toward the ball: move him toward the pitch centre instead
+        if (distXZ(p.pos, safeSpot) < minDist) {
+          const toC = Math.atan2(-safeSpot.z, -safeSpot.x);
+          p.pos = { x: safeSpot.x + Math.cos(toC) * (minDist + 0.8), y: 0, z: safeSpot.z + Math.sin(toC) * (minDist + 0.8) };
+        }
         p.vel = { x: 0, y: 0, z: 0 };
+      }
+      // Law 16: opponents stay outside the penalty area until a goal kick is in play
+      if (type === 'goal-kick') {
+        const defDir = -dir;
+        const boxEdge = PITCH.HALF_LENGTH - PITCH.PENALTY_BOX_DEPTH;
+        if (p.pos.x * defDir > boxEdge && Math.abs(p.pos.z) < PITCH.PENALTY_BOX_HALF_WIDTH) {
+          p.pos = { x: defDir * (boxEdge - 1), y: 0, z: p.pos.z };
+          p.vel = { x: 0, y: 0, z: 0 };
+        }
       }
     }
 
@@ -668,7 +729,7 @@ export function triggerSetPiece(state: MatchState, type: SetPieceType, team: 'ho
   }
 }
 
-function captureOffsideSnapshot(state: MatchState, passer: PlayerState): void {
+function captureOffsideSnapshot(state: MatchState, passer: PlayerState, recordPasser = true): void {
   const dir = getAttackDir(state, passer.team);
   const opp = getOpponent(passer.team);
   const oppPlayers = activePlayers(state, opp);
@@ -687,6 +748,7 @@ function captureOffsideSnapshot(state: MatchState, passer: PlayerState): void {
     }
   }
   state.ball.offsideSnapshot = snap;
+  if (!recordPasser) return;
   state.ball.lastPasserTeam = passer.team;
   state.ball.lastPasserId = passer.id;
   state.ball.lastPassTime = state.clockSeconds;
@@ -714,12 +776,15 @@ export function kickBall(
   state.ball.vel.x = nx * clampedSpeed;
   state.ball.vel.z = nz * clampedSpeed;
   state.ball.vel.y = clamp(loftVy, 0, 18);
-  state.ball.spin.x = spinX;
+  // spinX is top/back-spin: put it on the horizontal axis perpendicular to the kick (+spinX dips)
+  state.ball.spin.x = spinX * nz;
   state.ball.spin.y = spinY;
-  state.ball.spin.z = 0;
+  state.ball.spin.z = -spinX * nx;
   state.ball.lastTouchTeam = kicker.team;
   state.ball.lastTouchPlayerId = kicker.id;
   state.ball.outOfBoundsCooldown = 0.08;
+  state.ball.saveRolled = false;
+  state.ball.lastShotOnTarget = kind === 'shot' ? false : undefined;
 
   kicker.facing = Math.atan2(nz, nx);
   kicker.action = 'kick';
@@ -732,6 +797,8 @@ export function kickBall(
     state.stats[kicker.team].passesAttempted += 1;
     pushAudio(state, 'pass', clamp(clampedSpeed / 26, 0.35, 0.85));
   } else if (kind === 'shot') {
+    // team-mates beyond the line when the shot is struck are still offside if they play a rebound
+    captureOffsideSnapshot(state, kicker, false);
     kicker.stats.shots += 1;
     state.stats[kicker.team].shots += 1;
     // xG calculation based on distance & angle to goal
@@ -747,30 +814,36 @@ export function kickBall(
     if (Math.abs(projZ) <= PITCH.GOAL_HALF_WIDTH + 0.45 && projY >= -0.2 && projY <= PITCH.GOAL_HEIGHT + 0.45) {
       kicker.stats.shotsOnTarget += 1;
       state.stats[kicker.team].shotsOnTarget += 1;
+      state.ball.lastShotOnTarget = true;
     }
     pushAudio(state, 'kick', clamp(clampedSpeed / 30, 0.55, 1.0));
   } else {
-    state.ball.offsideSnapshot = {};
+    captureOffsideSnapshot(state, kicker, false); // a clearance to a team-mate is still subject to offside
     pushAudio(state, 'kick', 0.75);
   }
 }
 
-function executeSetPiece(state: MatchState, input: ControlInput, isHumanTurn: boolean): void {
+function executeSetPiece(state: MatchState, input: ControlInput, isHumanTurn: boolean, dt: number): void {
   const sp = state.setPiece;
   if (!sp) return;
-  const taker = findPlayer(state, sp.takerId) || pickTaker(state, sp.team, sp.type, sp.pos);
+  let taker = findPlayer(state, sp.takerId);
+  if (!taker || taker.subbedOut || taker.redCarded) {
+    taker = pickTaker(state, sp.team, sp.type, sp.pos);
+    sp.takerId = taker.id;
+  }
   const dir = getAttackDir(state, sp.team);
+  const frames = dt * 60; // the aim rates below were tuned per 60 Hz frame
 
   if (isHumanTurn) {
     if (Math.abs(input.moveZ) > 0.1 || Math.abs(input.moveX) > 0.1) {
-      sp.aimAngle = lerpAngle(sp.aimAngle, Math.atan2(input.moveZ, input.moveX), 0.12);
+      sp.aimAngle = lerpAngle(sp.aimAngle, Math.atan2(input.moveZ, input.moveX), 1 - Math.pow(0.88, frames));
     }
     if (sp.type === 'free-kick' || sp.type === 'penalty') {
-      sp.aimAngle = clamp(sp.aimAngle + input.moveZ * 0.015 * dir, -Math.PI, Math.PI);
+      sp.aimAngle = clamp(sp.aimAngle + input.moveZ * 0.015 * dir * frames, -Math.PI, Math.PI);
     }
   }
 
-  sp.timer -= 1 / 60;
+  sp.timer -= dt;
   const trigger =
     sp.timer <= 0 ||
     (isHumanTurn && (input.passJustPressed || input.shootJustReleased || input.lobJustPressed || input.throughJustPressed));
@@ -802,14 +875,29 @@ function executeSetPiece(state: MatchState, input: ControlInput, isHumanTurn: bo
     taker.action = 'throw';
   } else if (sp.type === 'goal-kick') {
     const wideTarget = teammates.find((m) => Math.abs(m.pos.z) > 10) || teammates[0];
-    const tx = wideTarget ? wideTarget.pos.x + dir * 8 : dir * 12;
-    const tz = wideTarget ? wideTarget.pos.z : randRange(state, -14, 14);
+    let tx = wideTarget ? wideTarget.pos.x + dir * 8 : dir * 12;
+    let tz = wideTarget ? wideTarget.pos.z : randRange(state, -14, 14);
+    if (isHumanTurn) {
+      // follow the user's aim
+      const L = 38;
+      tx = clamp(sp.pos.x + Math.cos(sp.aimAngle) * L, -PITCH.HALF_LENGTH + 2, PITCH.HALF_LENGTH - 2);
+      tz = clamp(sp.pos.z + Math.sin(sp.aimAngle) * L, -PITCH.HALF_WIDTH + 2, PITCH.HALF_WIDTH - 2);
+    }
     kickBall(state, taker, tx, tz, 23.5, 6.2, 0, 0, 'lob');
     state.ball.offsideSnapshot = {}; // No offside on goal kick
   } else if (sp.type === 'corner') {
-    const gx = dir * PITCH.HALF_LENGTH - dir * 8.5;
-    const gz = randRange(state, -4.5, 4.5);
-    const spin = (sp.pos.z >= 0 ? -1 : 1) * 5.2;
+    let gx = dir * PITCH.HALF_LENGTH - dir * 8.5;
+    let gz = randRange(state, -4.5, 4.5);
+    if (isHumanTurn) {
+      // deliver to where the user aims, kept inside the attacking box
+      const L = 26;
+      const lo = Math.min(dir * (PITCH.HALF_LENGTH - 16), dir * (PITCH.HALF_LENGTH - 2));
+      const hi = Math.max(dir * (PITCH.HALF_LENGTH - 16), dir * (PITCH.HALF_LENGTH - 2));
+      gx = clamp(sp.pos.x + Math.cos(sp.aimAngle) * L, lo, hi);
+      gz = clamp(sp.pos.z + Math.sin(sp.aimAngle) * L, -16, 16);
+    }
+    // same swing (in-swinger) at both ends: the curl sign flips with the attack direction
+    const spin = (sp.pos.z >= 0 ? -1 : 1) * 5.2 * dir;
     kickBall(state, taker, gx, gz, 21.5, 7.2, spin, 0, 'lob');
     state.ball.offsideSnapshot = {}; // No offside on corner
     pushCommentary(state, `Whipped corner delivery from ${taker.data.name}!`, 'exciting');
@@ -817,9 +905,23 @@ function executeSetPiece(state: MatchState, input: ControlInput, isHumanTurn: bo
     const gx = dir * PITCH.HALF_LENGTH;
     const distToGoal = Math.hypot(gx - sp.pos.x, sp.pos.z);
     if (distToGoal < 32 && (isHumanTurn ? input.shootJustReleased || input.shoot : nextRand(state) < 0.72)) {
-      const targetZ = randRange(state, -PITCH.GOAL_HALF_WIDTH + 0.6, PITCH.GOAL_HALF_WIDTH - 0.6);
-      const curve = targetZ >= 0 ? -6.5 : 6.5;
-      kickBall(state, taker, gx, targetZ, 26.5, 6.4, curve, -3.5, 'shot');
+      const maxZ = PITCH.GOAL_HALF_WIDTH - 0.6;
+      let targetZ: number;
+      if (isHumanTurn) {
+        // the stick at release wins; otherwise project the steered aim onto the goal line
+        const ax = Math.cos(sp.aimAngle);
+        const dxg = gx - sp.pos.x;
+        targetZ = Math.abs(input.moveZ) > 0.15
+          ? clamp(input.moveZ, -1, 1) * maxZ
+          : ax * Math.sign(dxg) > 0.05
+          ? clamp(sp.pos.z + (Math.sin(sp.aimAngle) / ax) * dxg, -maxZ, maxZ)
+          : 0;
+      } else {
+        targetZ = randRange(state, -maxZ, maxZ);
+      }
+      const curve = (targetZ >= 0 ? 6.5 : -6.5) * dir;
+      const fkSpeed = isHumanTurn && input.shootHoldTime > 0.1 ? 21 + clamp(input.shootHoldTime / 0.85, 0.3, 1) * 8 : 26.5;
+      kickBall(state, taker, gx, targetZ, fkSpeed, 6.4, curve, -3.5, 'shot');
       pushCommentary(state, `${taker.data.name} bends the free kick towards goal!`, 'exciting');
     } else {
       const mate = teammates.sort((a, b) => Math.abs(gx - a.pos.x) - Math.abs(gx - b.pos.x))[0];
@@ -832,8 +934,8 @@ function executeSetPiece(state: MatchState, input: ControlInput, isHumanTurn: bo
       : (nextRand(state) < 0.5 ? -1 : 1) * randRange(state, 1.4, 3.0);
     const pwr = isHumanTurn && input.shootHoldTime > 0.1 ? clamp(input.shootHoldTime / 0.85, 0.45, 1) : 0.76;
     const speed = 22 + pwr * 11;
-    const loft = input.chip ? 4.8 : 2.1 + pwr * 1.4;
-    kickBall(state, taker, gx, targetZ, speed, loft, input.finesse ? Math.sign(-targetZ) * 4 : 0, 0, 'shot');
+    const loft = isHumanTurn && input.chip ? 4.8 : 2.1 + pwr * 1.4;
+    kickBall(state, taker, gx, targetZ, speed, loft, isHumanTurn && input.finesse ? Math.sign(targetZ) * 4 * dir : 0, 0, 'shot');
     pushCommentary(state, `${taker.data.name} steps up from the spot...`, 'exciting');
   }
 
@@ -863,6 +965,7 @@ function recordReplayFrame(state: MatchState): void {
       action: p.action,
       animPhase: p.animPhase,
       redCarded: p.redCarded,
+      subbedOut: p.subbedOut,
     })),
   };
   state.replayBuffer.push(frame);
@@ -894,12 +997,11 @@ function handleGoalScored(state: MatchState, goalEnd: 'left' | 'right'): void {
       lastTouch.stats.goals += 1;
       lastTouch.stats.rating = clamp(lastTouch.stats.rating + 1.15, 4.0, 10.0);
       // Credit assist if different teammate passed recently
-      if (state.ball.lastPasserId && state.ball.lastPasserId !== lastTouch.id && state.ball.lastPasserTeam === scoringTeam && state.clockSeconds - state.ball.lastPassTime < 8) {
-        const assister = findPlayer(state, state.ball.lastPasserId);
-        if (assister) {
-          assister.stats.assists += 1;
-          assister.stats.rating = clamp(assister.stats.rating + 0.65, 4.0, 10.0);
-        }
+      // (the window is 8 s of real play, converted to the compressed match clock)
+      const assister = findPlayer(state, state.ball.lastPasserId);
+      if (assister && assister.id !== lastTouch.id && assister.team === scoringTeam && state.clockSeconds - state.ball.lastPassTime < 8 * matchTimeScale(state)) {
+        assister.stats.assists += 1;
+        assister.stats.rating = clamp(assister.stats.rating + 0.65, 4.0, 10.0);
       }
     } else {
       lastTouch.stats.rating = clamp(lastTouch.stats.rating - 1.2, 4.0, 10.0);
@@ -1040,8 +1142,6 @@ function attemptTackle(state: MatchState, tackler: PlayerState, isSlide: boolean
   tackler.action = isSlide ? 'slide' : 'tackle';
   tackler.actionTimer = isSlide ? 0.45 : 0.28;
   tackler.tackleCooldown = isSlide ? 0.95 : 0.55;
-  tackler.stats.tackles += 1;
-  state.stats[tackler.team].tackles += 1;
 
   if (isSlide) {
     // Lunge forward
@@ -1051,9 +1151,18 @@ function attemptTackle(state: MatchState, tackler: PlayerState, isSlide: boolean
   }
 
   const owner = findPlayer(state, state.ball.ownerId);
-  if (owner && owner.team !== tackler.team) {
+  // A keeper holding the ball inside his own area has it in his hands: it cannot be challenged.
+  const keeperHolding =
+    !!owner &&
+    owner.assignedPosition === 'GK' &&
+    Math.abs(owner.pos.x - -getAttackDir(state, owner.team) * PITCH.HALF_LENGTH) <= PITCH.PENALTY_BOX_DEPTH &&
+    Math.abs(owner.pos.z) <= PITCH.PENALTY_BOX_HALF_WIDTH;
+  if (owner && owner.team !== tackler.team && !keeperHolding) {
     const d = distXZ(tackler.pos, owner.pos);
     if (d <= reach) {
+      // only a challenge that reaches the carrier counts as a tackle
+      tackler.stats.tackles += 1;
+      state.stats[tackler.team].tackles += 1;
       const diff = DIFFICULTY_CONFIG[state.settings.difficulty];
       const defSkill = getEffectiveAttr(tackler, 'defending') / 100;
       const dribSkill = getEffectiveAttr(owner, 'dribbling') / 100;
@@ -1078,11 +1187,55 @@ function attemptTackle(state: MatchState, tackler: PlayerState, isSlide: boolean
     }
   }
 
-  // Loose ball interception lunge
-  if (!state.ball.ownerId && distXZ(tackler.pos, state.ball.pos) <= reach && state.ball.pos.y < 1.3) {
-    tackler.stats.tacklesWon += 1;
+  // Loose ball interception lunge (only to cut out the other team's ball; a team-mate's pass is
+  // collected normally, so offside is still checked)
+  if (!state.ball.ownerId && state.ball.lastTouchTeam !== tackler.team && distXZ(tackler.pos, state.ball.pos) <= reach && state.ball.pos.y < 1.3) {
     giveBall(state, tackler);
     pushAudio(state, 'tackle', 0.55);
+  }
+}
+
+/** Is the loose ball, on its current line, going to cross `team`'s goal line between the posts? */
+function shotOnTargetFor(state: MatchState, team: 'home' | 'away'): boolean {
+  const ball = state.ball;
+  const goalX = -getAttackDir(state, team) * PITCH.HALF_LENGTH;
+  if (Math.abs(ball.vel.x) < 0.5 || (goalX - ball.pos.x) * ball.vel.x <= 0) return false;
+  const t = (goalX - ball.pos.x) / ball.vel.x;
+  return Math.abs(ball.pos.z + ball.vel.z * t) <= PITCH.GOAL_HALF_WIDTH + 0.3;
+}
+
+function keeperReflex(state: MatchState, gk: PlayerState): number {
+  return ((gk.data.attributes.gkReflex ?? gk.data.ovr) / 100) * DIFFICULTY_CONFIG[state.settings.difficulty].gkReflexMult;
+}
+
+function keeperSaveChance(state: MatchState, gk: PlayerState): number {
+  const shotSpeed = Math.hypot(state.ball.vel.x, state.ball.vel.y, state.ball.vel.z);
+  return clamp(0.46 + keeperReflex(state, gk) * 0.42 - (shotSpeed - 18) * 0.015, 0.22, 0.92);
+}
+
+/** A save is by definition a shot on target: make sure the shot was counted as one. */
+function creditShotOnTargetForSave(state: MatchState): void {
+  if (state.ball.lastShotOnTarget !== false) return;
+  const shooter = findPlayer(state, state.ball.lastTouchPlayerId);
+  if (shooter) {
+    shooter.stats.shotsOnTarget += 1;
+    state.stats[shooter.team].shotsOnTarget += 1;
+  }
+  state.ball.lastShotOnTarget = true;
+}
+
+/** Did the current loose ball come from a shot? (A ball of unknown origin is treated as one.) */
+function ballIsFromShot(state: MatchState): boolean {
+  return state.ball.lastShotOnTarget !== undefined || !state.ball.lastTouchPlayerId;
+}
+
+function creditSave(state: MatchState, gk: PlayerState, ratingBonus: number, withEvent: boolean): void {
+  creditShotOnTargetForSave(state);
+  gk.stats.saves += 1;
+  state.stats[gk.team].saves += 1;
+  gk.stats.rating = clamp(gk.stats.rating + ratingBonus, 4.0, 10.0);
+  if (withEvent) {
+    pushEvent(state, { minute: state.matchMinute, period: state.period, team: gk.team, playerId: gk.id, playerName: gk.data.name, type: 'save' });
   }
 }
 
@@ -1107,7 +1260,6 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
       const tz = choice ? choice.pos.z : 0;
       const d = Math.hypot(tx - gk.pos.x, tz - gk.pos.z);
       kickBall(state, gk, tx, tz, clamp(d * 0.72 + 8, 12, 27), d > 24 ? 6.8 : 0.8, 0, 0, 'pass');
-      state.ball.offsideSnapshot = {}; // safe distribution
       gk.aiDecisionTimer = 0.85;
     }
     return;
@@ -1115,7 +1267,9 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
 
   // If ball is loose inside own penalty box and slow, rush out to claim it
   const distBallGoal = Math.abs(ball.pos.x - defGoalX);
-  if (!ball.ownerId && distBallGoal < 15.5 && Math.abs(ball.pos.z) < 16 && ball.vel.x * dir > -2.5) {
+  // (never straight after his own kick: the keeper must not chase down and re-catch his own distribution)
+  const ownKickMovingAway = ball.lastTouchPlayerId === gk.id && Math.hypot(ball.vel.x, ball.vel.z) > 4;
+  if (!ball.ownerId && gk.kickCooldown <= 0 && !ownKickMovingAway && distBallGoal < 15.5 && Math.abs(ball.pos.z) < 16 && ball.vel.x * dir > -2.5) {
     const moveSpeed = 6.2 + reflex * 1.4;
     const dx = ball.pos.x - gk.pos.x;
     const dz = ball.pos.z - gk.pos.z;
@@ -1126,10 +1280,9 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
       gk.facing = Math.atan2(dz, dx);
     }
     if (d < PHYSICS.GK_CATCH_REACH && ball.pos.y < 2.3) {
-      if (ball.lastTouchTeam && ball.lastTouchTeam !== gk.team && Math.hypot(ball.vel.x, ball.vel.z) > 10) {
-        gk.stats.saves += 1;
-        state.stats[gk.team].saves += 1;
-        gk.stats.rating = clamp(gk.stats.rating + 0.45, 4.0, 10.0);
+      // only a claim of an opponent's shot counts as a save
+      if (ball.lastTouchTeam && ball.lastTouchTeam !== gk.team && ballIsFromShot(state) && Math.hypot(ball.vel.x, ball.vel.z) > 10) {
+        creditSave(state, gk, 0.45, false);
         pushAudio(state, 'save', 0.9);
         pushCommentary(state, `Great claim by ${gk.data.name}!`, 'exciting');
       }
@@ -1142,8 +1295,9 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
   }
 
   // Shot coming toward goal -> dive / parry!
+  // (only for shots that are on target: a keeper does not dive at, or parry, a ball going wide)
   const ballHeadingIn = ball.vel.x * -dir > 7.5 && distBallGoal < 42;
-  if (!ball.ownerId && ballHeadingIn) {
+  if (!ball.ownerId && ballHeadingIn && shotOnTargetFor(state, gk.team)) {
     const tToGk = (gk.pos.x - ball.pos.x) / (Math.abs(ball.vel.x) > 0.5 ? ball.vel.x : -dir);
     if (tToGk > 0 && tToGk < 0.95) {
       const predZ = clamp(ball.pos.z + ball.vel.z * tToGk, -PITCH.GOAL_HALF_WIDTH + 0.2, PITCH.GOAL_HALF_WIDTH - 0.2);
@@ -1158,16 +1312,15 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
 
       const dBall = distXZ(gk.pos, ball.pos);
       const reach = (gk.action.startsWith('gk-dive') ? PHYSICS.GK_DIVE_REACH : PHYSICS.GK_CATCH_REACH) * (0.78 + reflex * 0.25);
-      if (dBall <= reach && ball.pos.y <= PITCH.GOAL_HEIGHT + 0.45 && ball.lastTouchTeam !== gk.team) {
+      // One save attempt per shot (not one per frame), also at a ball deflected goalwards by a team-mate
+      if (dBall <= reach && ball.pos.y <= PITCH.GOAL_HEIGHT + 0.45 && ball.lastTouchPlayerId !== gk.id && !ball.saveRolled) {
+        ball.saveRolled = true;
         // Save probability scaled by shot speed vs reflex
         const shotSpeed = Math.hypot(ball.vel.x, ball.vel.y, ball.vel.z);
-        const saveChance = clamp(0.46 + reflex * 0.42 - (shotSpeed - 18) * 0.015, 0.22, 0.92);
+        const saveChance = keeperSaveChance(state, gk);
         if (nextRand(state) < saveChance) {
-          gk.stats.saves += 1;
-          state.stats[gk.team].saves += 1;
-          gk.stats.rating = clamp(gk.stats.rating + 0.55, 4.0, 10.0);
+          if (ball.lastTouchTeam !== gk.team && ballIsFromShot(state)) creditSave(state, gk, 0.55, true);
           pushAudio(state, 'save', 0.95);
-          pushEvent(state, { minute: state.matchMinute, period: state.period, team: gk.team, playerId: gk.id, playerName: gk.data.name, type: 'save' });
           if (shotSpeed < 19 && nextRand(state) < 0.55) {
             giveBall(state, gk);
             gk.action = 'gk-catch';
@@ -1182,7 +1335,10 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
             ball.vel.y = randRange(state, 2.0, 4.8);
             ball.lastTouchTeam = gk.team;
             ball.lastTouchPlayerId = gk.id;
-            ball.offsideSnapshot = {};
+            ball.lastShotOnTarget = undefined;
+            ball.lastPasserId = null; // a save ends the move: no assist for the rebound
+            ball.lastPasserTeam = null;
+            // (a deliberate save does not reset offside, so the snapshot is kept)
             pushCommentary(state, `WHAT A SAVE by ${gk.data.name}! Parried away!`, 'exciting');
           }
           return;
@@ -1209,7 +1365,7 @@ function updateGoalkeeper(state: MatchState, gk: PlayerState, dt: number): void 
   gk.facing = Math.atan2(ball.pos.z - gk.pos.z, ball.pos.x - gk.pos.x);
 }
 
-function findBestPassTarget(state: MatchState, passer: PlayerState, isThrough: boolean): PlayerState | null {
+function findBestPassTarget(state: MatchState, passer: PlayerState, isThrough: boolean, aim?: { x: number; z: number }): PlayerState | null {
   const dir = getAttackDir(state, passer.team);
   const mates = activePlayers(state, passer.team).filter((m) => m.id !== passer.id && m.assignedPosition !== 'GK');
   const opps = activePlayers(state, getOpponent(passer.team));
@@ -1220,6 +1376,8 @@ function findBestPassTarget(state: MatchState, passer: PlayerState, isThrough: b
   for (const m of mates) {
     const d = distXZ(passer.pos, m.pos);
     if (d < 4 || d > 44) continue;
+    // a human aim restricts the choice to team-mates roughly in that direction
+    if (aim && ((m.pos.x - passer.pos.x) * aim.x + (m.pos.z - passer.pos.z) * aim.z) / d < 0.35) continue;
     const progress = (m.pos.x - passer.pos.x) * dir;
     // Check lane interception
     let blocked = 0;
@@ -1300,7 +1458,8 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
       const pwr = clamp(input.shootHoldTime / 0.85, 0.25, 1.0);
       const speedShot = 18.5 + pwr * 15.0 + (shootAttr / 100) * 3.5;
       const loft = input.chip ? 6.6 + pwr * 2.5 : input.finesse ? 2.5 + pwr * 2.8 : 1.6 + pwr * 3.9;
-      const spinY = input.finesse ? (targetZ >= 0 ? -5.8 : 5.8) : 0;
+      // curl sign follows the attack direction so the shot bends the same way at both ends
+      const spinY = input.finesse ? (targetZ >= 0 ? 5.8 : -5.8) * dir : 0;
       const spinX = input.finesse ? -1.8 : 1.2;
       kickBall(state, p, gx, targetZ, speedShot, loft, spinY, spinX, 'shot');
       state.chargePower = 0;
@@ -1338,13 +1497,15 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
 
     // Through ball
     if (input.throughJustPressed) {
-      const mate = findBestPassTarget(state, p, true);
+      const mate = findBestPassTarget(state, p, true, hasDir ? { x: nx / Math.hypot(nx, nz), z: nz / Math.hypot(nx, nz) } : undefined);
       if (mate) {
         const tx = mate.pos.x + dir * 9.5;
         const tz = mate.pos.z;
         kickBall(state, p, tx, tz, clamp(distXZ(p.pos, { x: tx, y: 0, z: tz }) * 0.8 + 8, 13, 27), 0.35, 0, 0, 'through');
       } else {
-        kickBall(state, p, p.pos.x + Math.cos(p.facing) * 22, p.pos.z + Math.sin(p.facing) * 22, 19.5, 0.35, 0, 0, 'through');
+        const ax = hasDir ? nx : Math.cos(p.facing);
+        const az = hasDir ? nz : Math.sin(p.facing);
+        kickBall(state, p, p.pos.x + ax * 22, p.pos.z + az * 22, 19.5, 0.35, 0, 0, 'through');
       }
       return;
     }
@@ -1354,7 +1515,7 @@ function updateHumanPlayer(state: MatchState, p: PlayerState, input: ControlInpu
       const gx = dir * PITCH.HALF_LENGTH;
       const inCrossZone = p.pos.x * dir > 24 && Math.abs(p.pos.z) > 15;
       if (inCrossZone) {
-        kickBall(state, p, gx - dir * 10, randRange(state, -4, 4), 21.0, 7.0, Math.sign(-p.pos.z) * 4.2, 0, 'lob');
+        kickBall(state, p, gx - dir * 10, randRange(state, -4, 4), 21.0, 7.0, Math.sign(-p.pos.z) * 4.2 * dir, 0, 'lob');
         pushCommentary(state, `${p.data.name} whips a cross into the box!`, 'exciting');
       } else {
         const tx = p.pos.x + (hasDir ? nx : Math.cos(p.facing)) * 28;
@@ -1409,13 +1570,13 @@ function updateOutfieldAI(state: MatchState, p: PlayerState, dt: number): void {
         const speedShot = randRange(state, 22, 31) * (0.88 + shootAttr / 500);
         const loft = randRange(state, 1.8, 4.6);
         const finesse = nextRand(state) < 0.35;
-        kickBall(state, p, gx, aimZ, speedShot, loft, finesse ? -Math.sign(aimZ) * 4.5 : 0, 0, 'shot');
+        kickBall(state, p, gx, aimZ, speedShot, loft, finesse ? Math.sign(aimZ) * 4.5 * dir : 0, 0, 'shot');
         return;
       }
 
       // Crossing from wing near box
       if (p.pos.x * dir > 31 && Math.abs(p.pos.z) > 16 && nextRand(state) < (tactics.attackingStyle === 'wing-play' ? 0.65 : 0.42)) {
-        kickBall(state, p, gx - dir * 9.5, randRange(state, -4, 4), 20.5, 6.8, -Math.sign(p.pos.z) * 4.0, 0, 'lob');
+        kickBall(state, p, gx - dir * 9.5, randRange(state, -4, 4), 20.5, 6.8, -Math.sign(p.pos.z) * 4.0 * dir, 0, 'lob');
         return;
       }
 
@@ -1467,7 +1628,9 @@ function updateOutfieldAI(state: MatchState, p: PlayerState, dt: number): void {
   // Without ball: check if we should press the ball
   const teammates = activePlayers(state, p.team).filter((m) => m.assignedPosition !== 'GK');
   const ballDist = distXZ(p.pos, state.ball.pos);
+  // the player who just kicked a loose ball (e.g. the set-piece taker) does not chase it: a team-mate goes for it
   const rankByDist = teammates
+    .filter((m) => state.ball.ownerId || m.id !== state.ball.lastTouchPlayerId)
     .map((m) => ({ id: m.id, d: distXZ(m.pos, state.ball.pos) }))
     .sort((a, b) => a.d - b.d);
   const isClosest = rankByDist[0]?.id === p.id;
@@ -1548,8 +1711,9 @@ function handleBallPickup(state: MatchState): void {
     const reach = p.assignedPosition === 'GK' ? PHYSICS.GK_CATCH_REACH : PHYSICS.DRIBBLE_REACH;
     const d = distXZ(p.pos, ball.pos);
     if (d <= reach) {
-      // Check offside ONLY if receiving a teammate's forward pass that was flagged in snapshot
-      if (ball.lastPasserTeam === p.team && ball.lastPasserId !== p.id && ball.offsideSnapshot[p.id]) {
+      // Check offside if the player was flagged when a team-mate last kicked the ball
+      // (the snapshot only ever holds the kicker's team-mates)
+      if (ball.offsideSnapshot[p.id]) {
         state.stats[p.team].offsides += 1;
         pushEvent(state, {
           minute: state.matchMinute,
@@ -1564,6 +1728,29 @@ function handleBallPickup(state: MatchState): void {
         return;
       }
 
+      // An opponent's shot reaching the keeper: one save attempt (shared with the dive logic)
+      const isShotAtKeeper =
+        p.assignedPosition === 'GK' &&
+        ball.lastTouchTeam !== null &&
+        ball.lastTouchTeam !== p.team &&
+        ballSpeed > 10 &&
+        ball.vel.x * getAttackDir(state, p.team) < 0;
+      if (isShotAtKeeper) {
+        const onTarget = shotOnTargetFor(state, p.team);
+        if (!onTarget) continue; // going wide: the keeper leaves it
+        if (ball.saveRolled) continue; // already beaten
+        ball.saveRolled = true;
+        // the ball is within his catching reach, so it is easier than a diving save
+        if (nextRand(state) >= Math.min(0.97, keeperSaveChance(state, p) + 0.15)) continue;
+        if (ballIsFromShot(state)) creditSave(state, p, 0.45, true);
+        pushAudio(state, 'save', 0.9);
+        p.action = 'gk-catch';
+        p.actionTimer = 0.45;
+        p.aiDecisionTimer = 0.8;
+        giveBall(state, p);
+        return;
+      }
+
       // High-speed shots/clearances shouldn't magically stick to outfield foot immediately
       if (p.assignedPosition !== 'GK' && ballSpeed > 26 && nextRand(state) < 0.35) {
         ball.vel.x *= -0.25;
@@ -1571,10 +1758,13 @@ function handleBallPickup(state: MatchState): void {
         ball.lastTouchTeam = p.team;
         ball.lastTouchPlayerId = p.id;
         ball.offsideSnapshot = {};
+        ball.saveRolled = false; // a deflection is a new ball for the keeper
+        ball.lastShotOnTarget = undefined;
         return;
       }
 
-      // Credit completed pass!
+      // Credit completed pass! (lastPasserId is kept as the assist candidate; clearing the team
+      // stops the pass from being credited twice)
       if (ball.lastPasserTeam === p.team && ball.lastPasserId && ball.lastPasserId !== p.id) {
         const passer = findPlayer(state, ball.lastPasserId);
         if (passer) {
@@ -1582,7 +1772,6 @@ function handleBallPickup(state: MatchState): void {
           state.stats[p.team].passesCompleted += 1;
           passer.stats.rating = clamp(passer.stats.rating + 0.04, 4.0, 10.0);
         }
-        ball.lastPasserId = null;
         ball.lastPasserTeam = null;
       }
 
@@ -1682,13 +1871,47 @@ export function startSecondHalf(state: MatchState): void {
   }
 }
 
+function shootoutTaker(state: MatchState, pen: PenaltyShootoutState): PlayerState | undefined {
+  const takerList = activePlayers(state, pen.turn);
+  return takerList[pen.round % Math.max(1, takerList.length)];
+}
+
+/** Line the players up for the current kick: taker at the spot, the other side's keeper in goal, the rest in the centre circle. */
+function positionShootoutPlayers(state: MatchState): void {
+  const pen = state.penaltyShootout;
+  if (!pen) return;
+  const taker = shootoutTaker(state, pen);
+  const keeper = getGK(state, getOpponent(pen.turn));
+  const spotX = PITCH.HALF_LENGTH - PITCH.PENALTY_SPOT_DIST;
+  const sides = { home: 0, away: 0 };
+  for (const p of activePlayers(state)) {
+    p.vel = { x: 0, y: 0, z: 0 };
+    p.action = 'idle';
+    p.actionTimer = 0;
+    p.hasBall = false;
+    if (taker && p.id === taker.id) {
+      p.pos = { x: spotX - 1.4, y: 0, z: 0 };
+      p.facing = 0;
+    } else if (keeper && p.id === keeper.id) {
+      p.pos = { x: PITCH.HALF_LENGTH - 0.3, y: 0, z: 0 };
+      p.facing = Math.PI;
+    } else {
+      const i = sides[p.team]++;
+      p.pos = { x: (p.team === 'home' ? -1 : 1) * (1.2 + (i % 2) * 1.6), y: 0, z: -6 + Math.floor(i / 2) * 2.4 };
+      p.facing = 0;
+    }
+  }
+}
+
 export function startPenaltyShootout(state: MatchState): void {
   state.phase = 'penalty-shootout';
   state.penaltyShootout = createPenaltyShootoutState(state.homeTeam, state.awayTeam);
-  state.ball.ownerId = null;
+  releaseBall(state);
   state.ball.inGoal = null;
   state.ball.pos = { x: PITCH.HALF_LENGTH - PITCH.PENALTY_SPOT_DIST, y: PITCH.BALL_RADIUS, z: 0 };
   state.ball.vel = { x: 0, y: 0, z: 0 };
+  state.ball.spin = { x: 0, y: 0, z: 0 };
+  positionShootoutPlayers(state);
   showBanner(state, 'PENALTY SHOOTOUT', 'First to 5 kicks + Sudden Death', 2.5);
   pushAudio(state, 'whistle-long', 0.95);
   pushCommentary(state, 'Deadlocked! We are heading to a dramatic penalty shootout!', 'exciting');
@@ -1705,16 +1928,17 @@ function stepPenaltyShootout(state: MatchState, dt: number, input: ControlInput)
 
   if (pen.phase === 'aiming') {
     if (isHumanShooter) {
-      pen.aimX = clamp(pen.aimX + input.moveZ * 1.45 * dt, -1, 1);
-      pen.aimY = clamp(pen.aimY - input.moveX * 1.1 * dt, 0.1, 0.95);
+      // camera sits behind the spot: Left/Right (moveX) steer the aim sideways, Up (moveZ < 0) raises it
+      pen.aimX = clamp(pen.aimX + input.moveX * 1.45 * dt, -1, 1);
+      pen.aimY = clamp(pen.aimY - input.moveZ * 1.1 * dt, 0.1, 0.95);
       if (input.shootJustReleased || input.passJustPressed) {
         pen.power = input.shootHoldTime > 0.08 ? clamp(input.shootHoldTime / 0.85, 0.35, 1.0) : 0.74;
         pen.keeperDive = Math.floor(nextRand(state) * 3 - 1) as -1 | 0 | 1;
         launchPenaltyKick(state, pen);
       }
     } else if (isHumanKeeper) {
-      if (input.moveZ < -0.25) pen.keeperDive = -1;
-      else if (input.moveZ > 0.25) pen.keeperDive = 1;
+      if (input.moveX < -0.25) pen.keeperDive = -1;
+      else if (input.moveX > 0.25) pen.keeperDive = 1;
       else pen.keeperDive = 0;
       if (pen.phaseTimer >= 1.7) {
         pen.aimX = (nextRand(state) < 0.5 ? -1 : 1) * randRange(state, 0.25, 0.9);
@@ -1741,7 +1965,8 @@ function stepPenaltyShootout(state: MatchState, dt: number, input: ControlInput)
         Math.abs(state.ball.pos.z) < PITCH.GOAL_HALF_WIDTH - 0.15 &&
         state.ball.pos.y < PITCH.GOAL_HEIGHT - 0.15 &&
         pen.lastResult !== 'saved' &&
-        pen.lastResult !== 'post';
+        // off the post and in still counts
+        (pen.lastResult !== 'post' || state.ball.pos.x > PITCH.HALF_LENGTH + 0.1);
 
       if (scored) {
         pen.lastResult = 'goal';
@@ -1768,8 +1993,7 @@ function stepPenaltyShootout(state: MatchState, dt: number, input: ControlInput)
       }
 
       const teamData = getTeamData(state, pen.turn);
-      const takerList = activePlayers(state, pen.turn);
-      const taker = takerList[pen.round % Math.max(1, takerList.length)] || { id: '', data: { name: teamData.shortName } };
+      const taker = shootoutTaker(state, pen) || { id: '', data: { name: teamData.shortName } };
       pen.kicks.push({
         team: pen.turn,
         playerId: taker.id,
@@ -1804,6 +2028,7 @@ function stepPenaltyShootout(state: MatchState, dt: number, input: ControlInput)
       state.ball.pos = { x: PITCH.HALF_LENGTH - PITCH.PENALTY_SPOT_DIST, y: PITCH.BALL_RADIUS, z: 0 };
       state.ball.vel = { x: 0, y: 0, z: 0 };
       state.ball.spin = { x: 0, y: 0, z: 0 };
+      positionShootoutPlayers(state);
     }
   }
 }
@@ -1868,31 +2093,66 @@ export function finalizeMatch(state: MatchState): void {
   const sorted = [...state.players].sort((a, b) => b.stats.rating - a.stats.rating);
   state.motmPlayerId = sorted[0]?.id || null;
 
+  const pens = state.penaltyShootout?.winner ? state.penaltyShootout : null;
+  const penText = pens ? ` (${pens.homeScore} – ${pens.awayScore} pens)` : '';
   showBanner(
     state,
     'FULL TIME',
-    `${state.homeTeam.shortName} ${state.homeScore} – ${state.awayScore} ${state.awayTeam.shortName}`,
+    `${state.homeTeam.shortName} ${state.homeScore} – ${state.awayScore} ${state.awayTeam.shortName}${penText}`,
     5.0,
   );
   pushAudio(state, 'whistle-long', 1.0);
-  pushCommentary(state, `Full time! Final score: ${state.homeTeam.name} ${state.homeScore} - ${state.awayScore} ${state.awayTeam.name}.`, 'info');
+  pushCommentary(state, `Full time! Final score: ${state.homeTeam.name} ${state.homeScore} - ${state.awayScore} ${state.awayTeam.name}${penText}.`, 'info');
 }
 
 export function skipReplay(state: MatchState): void {
-  if (state.phase === 'replay') {
-    state.phase = state.replayReturnPhase;
-    if (state.replayReturnPhase === 'kickoff') {
-      const conceding = state.lastGoalScorerId
-        ? getOpponent(findPlayer(state, state.lastGoalScorerId)?.team || 'home')
-        : 'away';
-      setupKickoff(state, conceding);
-    }
+  if (state.phase !== 'replay') return;
+  const resume = state.replayResume;
+  state.replayResume = null;
+  state.phase = state.replayReturnPhase;
+  if (resume) {
+    // a replay watched from the pause menu: carry on exactly where play stopped
+    state.setPiece = resume.setPiece;
+    state.penaltyShootout = resume.penaltyShootout;
+    Object.assign(state.ball, resume.ball); // keep the same ball object (others may hold a reference)
+    state.phaseTimer = resume.phaseTimer;
+  } else if (state.replayReturnPhase === 'kickoff') {
+    // the post-goal replay leads into the conceding team's kickoff
+    setupKickoff(state, concedingTeamOfLastGoal(state));
   }
 }
 
-export function startInstantReplay(state: MatchState, returnPhase: MatchPhase = 'live'): void {
+/**
+ * Start an instant replay of the buffered footage. Started from the goal celebration (the automatic
+ * goal replay) it ends in a fresh kickoff for the conceding team. Started from any other phase (e.g. the
+ * pause menu, with or without a returnPhase) it saves the current phase and any pending set piece,
+ * kickoff or shootout, and restores them unchanged when the replay ends or is skipped.
+ */
+export function startInstantReplay(state: MatchState, returnPhase?: MatchPhase): void {
   if (state.replayBuffer.length < 10) return;
-  state.replayReturnPhase = returnPhase;
+  if (state.phase === 'replay') return;
+  if (state.phase === 'goal') {
+    state.replayReturnPhase = 'kickoff';
+    state.replayResume = null;
+  } else {
+    void returnPhase; // the phase to go back to is always the current one
+    state.replayReturnPhase = state.phase;
+    state.replayResume = {
+      setPiece: state.setPiece ? { ...state.setPiece, pos: { ...state.setPiece.pos } } : null,
+      penaltyShootout: state.penaltyShootout
+        ? { ...state.penaltyShootout, kicks: state.penaltyShootout.kicks.map((k) => ({ ...k })) }
+        : null,
+      ball: {
+        ...state.ball,
+        pos: { ...state.ball.pos },
+        vel: { ...state.ball.vel },
+        spin: { ...state.ball.spin },
+        netRipplePoint: { ...state.ball.netRipplePoint },
+        offsideSnapshot: { ...state.ball.offsideSnapshot },
+      },
+      phaseTimer: state.phaseTimer,
+    };
+  }
   state.replayPlaybackIndex = Math.max(0, state.replayBuffer.length - 135);
   state.replayFrameTimer = 0;
   state.phase = 'replay';
@@ -1911,6 +2171,9 @@ export function substitutePlayer(state: MatchState, side: 'home' | 'away', outPl
   if (benchIdx < 0) return { ok: false, reason: 'Selected substitute is not available on the bench.' };
 
   const inData = bench.splice(benchIdx, 1)[0];
+  // a reserve keeper brought on when the team has no keeper left (e.g. after a GK red card) goes in goal
+  const teamHasKeeper = state.players.some((p) => p.team === side && !p.subbedOut && !p.redCarded && p.assignedPosition === 'GK');
+  const fillsEmptyGoal = !teamHasKeeper && inData.position === 'GK';
   outPlayer.subbedOut = true;
   if (state.ball.ownerId === outPlayer.id) releaseBall(state, outPlayer);
 
@@ -1918,8 +2181,8 @@ export function substitutePlayer(state: MatchState, side: 'home' | 'away', outPl
     id: `${side}_${inData.id}`,
     team: side,
     data: inData,
-    slotIndex: outPlayer.slotIndex,
-    assignedPosition: outPlayer.assignedPosition,
+    slotIndex: fillsEmptyGoal ? 0 : outPlayer.slotIndex,
+    assignedPosition: fillsEmptyGoal ? 'GK' : outPlayer.assignedPosition,
     pos: { ...outPlayer.pos },
     vel: { x: 0, y: 0, z: 0 },
     facing: outPlayer.facing,
@@ -1941,6 +2204,8 @@ export function substitutePlayer(state: MatchState, side: 'home' | 'away', outPl
   };
 
   state.players.push(subState);
+  // the substitute takes over a set piece the outgoing player was lined up to take
+  if (state.setPiece && state.setPiece.takerId === outPlayer.id) state.setPiece.takerId = subState.id;
   if (outPlayer.isControlled) {
     outPlayer.isControlled = false;
     setControlledPlayer(state, subState.id);
@@ -1971,7 +2236,7 @@ export function updateTeamTacticsInMatch(state: MatchState, side: 'home' | 'away
 }
 
 export function stepMatch(state: MatchState, rawDt: number, input: ControlInput = createEmptyInput()): void {
-  const dt = Math.min(Math.max(rawDt, 0), 0.05);
+  const dt = Number.isFinite(rawDt) ? Math.min(Math.max(rawDt, 0), 0.05) : 0;
   if (dt <= 0) return;
 
   state.tickCount += 1;
@@ -2027,16 +2292,7 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
     state.stats[possTeam].possessionTime += dt;
 
     // Check period end
-    const targetEnd =
-      state.period === 1
-        ? (45 + Math.ceil(state.stoppageMinutes)) * 60
-        : state.period === 2
-        ? (90 + Math.ceil(state.stoppageMinutes)) * 60
-        : state.period === 3
-        ? (105 + Math.ceil(state.stoppageMinutes * 0.5)) * 60
-        : (120 + Math.ceil(state.stoppageMinutes * 0.5)) * 60;
-
-    if (state.clockSeconds >= targetEnd) {
+    if (state.clockSeconds >= getPeriodEndSeconds(state)) {
       advancePeriodOrEnd(state);
       return;
     }
@@ -2053,10 +2309,7 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
       if (state.replayBuffer.length > 35 && state.settings.controlSide !== 'spectate') {
         startInstantReplay(state, 'kickoff');
       } else {
-        const conceding = state.lastGoalScorerId
-          ? getOpponent(findPlayer(state, state.lastGoalScorerId)?.team || 'home')
-          : 'away';
-        setupKickoff(state, conceding);
+        setupKickoff(state, concedingTeamOfLastGoal(state));
       }
     }
     return;
@@ -2066,7 +2319,7 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
     const sp = state.setPiece;
     if (sp) {
       const isHumanTurn = state.settings.controlSide === sp.team;
-      executeSetPiece(state, input, isHumanTurn);
+      executeSetPiece(state, input, isHumanTurn, dt);
     } else {
       state.phase = 'live';
     }
@@ -2084,7 +2337,8 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
   // Ensure we always control a valid player if user is playing
   if (state.settings.controlSide !== 'spectate') {
     const ctrl = findPlayer(state, state.controlledPlayerId);
-    if (!ctrl || ctrl.redCarded || ctrl.subbedOut) {
+    // (the user only drives the keeper while he has the ball; afterwards control returns to an outfielder)
+    if (!ctrl || ctrl.redCarded || ctrl.subbedOut || (ctrl.assignedPosition === 'GK' && state.ball.ownerId !== ctrl.id)) {
       selectBestControlledPlayer(state);
     }
   }
@@ -2130,7 +2384,11 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
     }
 
     p.animPhase += dt * (2.5 + Math.hypot(p.vel.x, p.vel.z) * 1.5);
+
+    // a foul just stopped play: the rest of this tick must not run live play on top of the set piece
+    if (state.phase !== 'live') break;
   }
+  if (state.phase !== 'live') return;
 
   resolvePlayerCollisions(state);
 
@@ -2194,7 +2452,14 @@ export function stepMatch(state: MatchState, rawDt: number, input: ControlInput 
 export function buildMatchSummary(state: MatchState): MatchResultSummary {
   const scorers = state.events
     .filter((e) => e.type === 'goal' || e.type === 'own-goal' || e.type === 'penalty-goal')
-    .map((e) => ({ team: e.team, playerId: e.playerId, playerName: e.playerName, minute: e.minute }));
+    .map((e) => ({
+      team: e.team, // the team credited with the goal
+      // squad player id (as in playerRatings and simulateFullMatchFast), not the match-state id
+      playerId: findPlayer(state, e.playerId)?.data.id ?? e.playerId,
+      playerName: e.playerName,
+      minute: e.minute,
+      ...(e.type === 'own-goal' ? { ownGoal: true } : {}),
+    }));
 
   const ratings = state.players
     .map((p) => ({
@@ -2271,19 +2536,44 @@ export function simulateFullMatchFast(
   let winner: 'home' | 'away' | 'draw' = homeScore > awayScore ? 'home' : awayScore > homeScore ? 'away' : 'draw';
 
   if (winner === 'draw' && !allowDraw) {
-    homePenScore = 3 + Math.floor(rand() * 3);
-    awayPenScore = 3 + Math.floor(rand() * 3);
-    if (homePenScore === awayPenScore) {
-      if (rand() < 0.5) homePenScore += 1;
-      else awayPenScore += 1;
+    // Simulate kick by kick (home first) so the score is one a real best-of-5 / sudden-death shootout can end on
+    let h = 0;
+    let a = 0;
+    let hk = 0;
+    let ak = 0;
+    const decided = () =>
+      hk <= 5 && ak <= 5
+        ? h > a + (5 - ak) || a > h + (5 - hk) || (hk === 5 && ak === 5 && h !== a)
+        : hk === ak && h !== a;
+    while (!decided() && hk < 30) {
+      if (hk === ak) {
+        if (rand() < 0.75) h++;
+        hk++;
+      } else {
+        if (rand() < 0.75) a++;
+        ak++;
+      }
     }
-    winner = homePenScore > awayPenScore ? 'home' : 'away';
+    if (h === a) h++; // safety net, practically unreachable
+    homePenScore = h;
+    awayPenScore = a;
+    winner = h > a ? 'home' : 'away';
   }
 
+  // goals come from the actual starting XI (squad order kept, so default squads give the same picks)
+  const startingXI = (team: TeamData): PlayerData[] => {
+    const ids = new Set(team.startingIds);
+    const xi = team.players.filter((p) => ids.has(p.id));
+    return xi.length ? xi : team.players.slice(0, 11);
+  };
+  const fallbackPlayer = (team: TeamData): PlayerData => {
+    const xi = startingXI(team);
+    return xi[9] || xi[xi.length - 1] || team.players[0];
+  };
   const pickScorer = (team: TeamData) => {
-    const pool = team.players.slice(0, 11).filter((p) => p.position !== 'GK');
+    const pool = startingXI(team).filter((p) => p.position !== 'GK');
     const weighted = pool.flatMap((p) => Array(p.position === 'FWD' ? 4 : p.position === 'MID' ? 2 : 1).fill(p));
-    return weighted[Math.floor(rand() * weighted.length)] || team.players[9];
+    return weighted[Math.floor(rand() * weighted.length)] || fallbackPlayer(team);
   };
 
   const scorers: MatchResultSummary['scorers'] = [];
@@ -2337,9 +2627,10 @@ export function simulateFullMatchFast(
   };
 
   const motmSource = winner === 'away' ? awayTeam : homeTeam;
+  const motmFallback = fallbackPlayer(motmSource);
   const motmPlayer = scorers.find((sc) => sc.team === (winner === 'away' ? 'away' : 'home')) || {
-    playerId: motmSource.players[9].id,
-    playerName: motmSource.players[9].name,
+    playerId: motmFallback.id,
+    playerName: motmFallback.name,
   };
 
   return {

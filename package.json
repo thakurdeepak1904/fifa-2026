@@ -23,7 +23,9 @@
       "package.json"
     ],
     "linux": {
-      "target": ["dir"],
+      "target": [
+        "dir"
+      ],
       "category": "Game",
       "executableName": "fifa-2026-desktop"
     },
@@ -40,12 +42,15 @@
     "three": "^0.172.0"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@types/three": "^0.172.0",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.1.5",
     "electron-builder": "^25.1.8",
+    "jsdom": "^25.0.1",
     "typescript": "^5.7.3",
     "vite": "^6.0.11",
     "vitest": "^2.1.8"

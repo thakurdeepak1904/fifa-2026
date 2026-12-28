@@ -32,11 +32,16 @@ export function stepBallPhysics(ball: BallState, dt: number, weather: Weather, a
     hitSpeed: 0,
   };
 
-  if (ball.postHitCooldown > 0) ball.postHitCooldown = Math.max(0, ball.postHitCooldown - dt);
-  if (ball.outOfBoundsCooldown > 0) ball.outOfBoundsCooldown = Math.max(0, ball.outOfBoundsCooldown - dt);
-  if (ball.netRipple > 0) ball.netRipple = Math.max(0, ball.netRipple - dt * 1.4);
+  // Invalid dt (NaN, negative, -Infinity) advances nothing; never wind timers backwards or poison them.
+  const cdDt = Number.isFinite(dt) ? Math.max(dt, 0) : 0;
+  ball.postHitCooldown = sanitizeFinite(ball.postHitCooldown);
+  ball.outOfBoundsCooldown = sanitizeFinite(ball.outOfBoundsCooldown);
+  ball.netRipple = sanitizeFinite(ball.netRipple);
+  if (ball.postHitCooldown > 0) ball.postHitCooldown = Math.max(0, ball.postHitCooldown - cdDt);
+  if (ball.outOfBoundsCooldown > 0) ball.outOfBoundsCooldown = Math.max(0, ball.outOfBoundsCooldown - cdDt);
+  if (ball.netRipple > 0) ball.netRipple = Math.max(0, ball.netRipple - cdDt * 1.4);
 
-  const safeDt = Math.min(Math.max(dt, 0), 0.05);
+  const safeDt = Math.min(cdDt, 0.05);
   if (safeDt <= 0) return result;
 
   // Guard against corrupted state
@@ -57,9 +62,10 @@ export function stepBallPhysics(ball: BallState, dt: number, weather: Weather, a
 
   // Forces when free (not dribbling tightly)
   if (!ball.ownerId) {
-    // Sub-step high-speed balls to prevent tunneling through posts/goal line
+    // Sub-step so the ball travels <= 3 cm per sub-step: it can never skip past a post/crossbar
+    // (contact radius 0.195 m) and the flight is (nearly) frame-rate independent. Max 64 sub-steps.
     const speed = Math.hypot(ball.vel.x, ball.vel.y, ball.vel.z);
-    const subSteps = speed > 18 ? 3 : speed > 9 ? 2 : 1;
+    const subSteps = Math.min(64, Math.max(1, Math.ceil((speed * safeDt) / 0.03)));
     const subDt = safeDt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
@@ -145,8 +151,10 @@ export function stepBallPhysics(ball: BallState, dt: number, weather: Weather, a
 
       // Net containment if ball is already inside goal or enters goal
       if (ball.inGoal) {
-        const goalSign = ball.inGoal === 'home' ? -1 : 1; // home defends -X, away defends +X
-        constrainBallInNet(ball, goalSign);
+        // Use the net the ball is actually in: ends swap at half-time (and in extra time),
+        // so inGoal ('home'/'away') does not map to a fixed side of the pitch.
+        const goalSign: -1 | 1 = ball.pos.x < 0 ? -1 : 1;
+        constrainBallInNet(ball, goalSign, subDt);
         continue;
       }
 
@@ -157,26 +165,26 @@ export function stepBallPhysics(ball: BallState, dt: number, weather: Weather, a
 
         if (
           prevX >= -PITCH.HALF_LENGTH - PITCH.BALL_RADIUS &&
-          ball.pos.x < -PITCH.HALF_LENGTH - PITCH.BALL_RADIUS * 0.65 &&
+          ball.pos.x < -PITCH.HALF_LENGTH - PITCH.BALL_RADIUS &&
           Math.abs(ball.pos.z) < halfW &&
           ball.pos.y < maxH
         ) {
           result.goalSide = 'left';
           ball.netRipple = 1.0;
           ball.netRipplePoint = { x: -PITCH.HALF_LENGTH - PITCH.GOAL_DEPTH, y: ball.pos.y, z: ball.pos.z };
-          constrainBallInNet(ball, -1);
+          constrainBallInNet(ball, -1, subDt);
           break;
         }
         if (
           prevX <= PITCH.HALF_LENGTH + PITCH.BALL_RADIUS &&
-          ball.pos.x > PITCH.HALF_LENGTH + PITCH.BALL_RADIUS * 0.65 &&
+          ball.pos.x > PITCH.HALF_LENGTH + PITCH.BALL_RADIUS &&
           Math.abs(ball.pos.z) < halfW &&
           ball.pos.y < maxH
         ) {
           result.goalSide = 'right';
           ball.netRipple = 1.0;
           ball.netRipplePoint = { x: PITCH.HALF_LENGTH + PITCH.GOAL_DEPTH, y: ball.pos.y, z: ball.pos.z };
-          constrainBallInNet(ball, 1);
+          constrainBallInNet(ball, 1, subDt);
           break;
         }
 
@@ -214,12 +222,16 @@ export function stepBallPhysics(ball: BallState, dt: number, weather: Weather, a
   return result;
 }
 
+const NO_FRAME_HIT = { hit: false, speed: 0 } as const;
+
 function checkGoalFrameCollision(ball: BallState): { hit: boolean; speed: number } {
   let hit = false;
   let maxImpact = 0;
   const rSum = PITCH.BALL_RADIUS + PITCH.POST_RADIUS;
+  // Cheap early-out: the frame can only be touched near either goal line (runs every sub-step).
+  if (Math.abs(Math.abs(ball.pos.x) - PITCH.HALF_LENGTH) >= rSum) return NO_FRAME_HIT;
 
-  for (const sign of [-1, 1]) {
+  for (let sign = -1; sign <= 1; sign += 2) {
     const gx = sign * PITCH.HALF_LENGTH;
     // Vertical posts at z = ±GOAL_HALF_WIDTH, y in [0, GOAL_HEIGHT]
     if (ball.pos.y <= PITCH.GOAL_HEIGHT + PITCH.BALL_RADIUS) {
@@ -269,7 +281,7 @@ function checkGoalFrameCollision(ball: BallState): { hit: boolean; speed: number
   return { hit, speed: maxImpact };
 }
 
-function constrainBallInNet(ball: BallState, goalSign: -1 | 1): void {
+function constrainBallInNet(ball: BallState, goalSign: -1 | 1, dt: number): void {
   const minInner = PITCH.HALF_LENGTH + PITCH.BALL_RADIUS * 0.2;
   const maxOuter = PITCH.HALF_LENGTH + PITCH.GOAL_DEPTH - PITCH.BALL_RADIUS;
   const absX = Math.abs(ball.pos.x);
@@ -295,7 +307,8 @@ function constrainBallInNet(ball: BallState, goalSign: -1 | 1): void {
     ball.pos.y = PITCH.GOAL_HEIGHT - PITCH.BALL_RADIUS;
     ball.vel.y *= -0.2;
   }
-  // Extra damping in net
-  ball.vel.x *= 0.9;
-  ball.vel.z *= 0.9;
+  // Extra damping in net (0.9 per 1/60 s, independent of the number of sub-steps)
+  const damp = Math.pow(0.9, dt * 60);
+  ball.vel.x *= damp;
+  ball.vel.z *= damp;
 }

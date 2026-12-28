@@ -147,8 +147,8 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
         <div className="panel">
           <h3 style={{ fontSize: 22, marginBottom: 14, color: 'var(--gold)' }}>Match Settings</h3>
           <div className="field">
-            <label>Difficulty</label>
-            <select className="select" value={settings.difficulty} onChange={(e) => setSettings({ ...settings, difficulty: e.target.value as MatchSettings['difficulty'] })}>
+            <label htmlFor="ko-difficulty">Difficulty</label>
+            <select id="ko-difficulty" className="select" value={settings.difficulty} onChange={(e) => setSettings({ ...settings, difficulty: e.target.value as MatchSettings['difficulty'] })}>
               <option value="amateur">Amateur</option>
               <option value="semi-pro">Semi-Pro</option>
               <option value="professional">Professional</option>
@@ -157,8 +157,8 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
             </select>
           </div>
           <div className="field">
-            <label>Half Length</label>
-            <select className="select" value={settings.halfLengthMinutes} onChange={(e) => setSettings({ ...settings, halfLengthMinutes: Number(e.target.value) })}>
+            <label htmlFor="ko-half-length">Half Length</label>
+            <select id="ko-half-length" className="select" value={settings.halfLengthMinutes} onChange={(e) => setSettings({ ...settings, halfLengthMinutes: Number(e.target.value) })}>
               <option value={1}>1 Min / Half (Fast)</option>
               <option value={2}>2 Min / Half</option>
               <option value={3}>3 Min / Half</option>
@@ -167,8 +167,8 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
             </select>
           </div>
           <div className="field">
-            <label>Stadium (2026 Host Venues)</label>
-            <select className="select" value={settings.stadiumId} onChange={(e) => setSettings({ ...settings, stadiumId: e.target.value })}>
+            <label htmlFor="ko-stadium">Stadium (2026 Host Venues)</label>
+            <select id="ko-stadium" className="select" value={settings.stadiumId} onChange={(e) => setSettings({ ...settings, stadiumId: e.target.value })}>
               {STADIUMS.map((st) => (
                 <option key={st.id} value={st.id}>{st.name} — {st.city}</option>
               ))}
@@ -176,16 +176,16 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
           </div>
           <div className="grid-2" style={{ gap: 10 }}>
             <div className="field">
-              <label>Time</label>
-              <select className="select" value={settings.timeOfDay} onChange={(e) => setSettings({ ...settings, timeOfDay: e.target.value as MatchSettings['timeOfDay'] })}>
+              <label htmlFor="ko-time">Time</label>
+              <select id="ko-time" className="select" value={settings.timeOfDay} onChange={(e) => setSettings({ ...settings, timeOfDay: e.target.value as MatchSettings['timeOfDay'] })}>
                 <option value="night">Night</option>
                 <option value="dusk">Dusk</option>
                 <option value="day">Day</option>
               </select>
             </div>
             <div className="field">
-              <label>Weather</label>
-              <select className="select" value={settings.weather} onChange={(e) => setSettings({ ...settings, weather: e.target.value as MatchSettings['weather'] })}>
+              <label htmlFor="ko-weather">Weather</label>
+              <select id="ko-weather" className="select" value={settings.weather} onChange={(e) => setSettings({ ...settings, weather: e.target.value as MatchSettings['weather'] })}>
                 <option value="clear">Clear</option>
                 <option value="rain">Rain</option>
                 <option value="snow">Snow</option>
@@ -193,8 +193,8 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
             </div>
           </div>
           <div className="field">
-            <label>Camera Angle</label>
-            <select className="select" value={settings.camera} onChange={(e) => setSettings({ ...settings, camera: e.target.value as MatchSettings['camera'] })}>
+            <label htmlFor="ko-camera">Camera Angle</label>
+            <select id="ko-camera" className="select" value={settings.camera} onChange={(e) => setSettings({ ...settings, camera: e.target.value as MatchSettings['camera'] })}>
               <option value="tele">Tele Broadcast</option>
               <option value="dynamic">Dynamic</option>
               <option value="pro">Pro Chase</option>
@@ -202,8 +202,8 @@ export const KickOffScreen: React.FC<KickOffScreenProps> = ({
             </select>
           </div>
           <div className="field">
-            <label>Control Side</label>
-            <select className="select" value={settings.controlSide} onChange={(e) => setSettings({ ...settings, controlSide: e.target.value as MatchSettings['controlSide'] })}>
+            <label htmlFor="ko-control-side">Control Side</label>
+            <select id="ko-control-side" className="select" value={settings.controlSide} onChange={(e) => setSettings({ ...settings, controlSide: e.target.value as MatchSettings['controlSide'] })}>
               <option value="home">Play as Home</option>
               <option value="away">Play as Away</option>
               <option value="spectate">AI vs AI (Broadcast)</option>

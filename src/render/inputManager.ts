@@ -1,5 +1,13 @@
 import { ControlInput, ControlScheme } from '../game/types';
 
+/** Keys that may be adopted as "held" from OS auto-repeat (movement/sprint only, never actions). */
+const HOLD_ONLY_KEYS = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight',
+]);
+
+// Standard gamepad mapping
+const PAD_START = 9;
+
 export class InputManager {
   private keys = new Set<string>();
   private justPressed = new Set<string>();
@@ -9,6 +17,8 @@ export class InputManager {
   private onPauseCallback?: () => void;
   private onCameraCallback?: () => void;
   private scheme: ControlScheme = 'wasd';
+  private enabled = true;
+  private prevPadButtons = new Set<number>();
 
   private boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
   private boundKeyUp = (e: KeyboardEvent) => this.handleKeyUp(e);
@@ -33,6 +43,16 @@ export class InputManager {
     this.scheme = scheme;
   }
 
+  /**
+   * Disable gameplay input (e.g. while a pause menu is open). While disabled only the pause
+   * keys are handled and Tab/Space keep their default behaviour for menu navigation.
+   * Any state recorded so far is dropped so it cannot leak into play on resume.
+   */
+  public setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this.clearAll();
+  }
+
   public clearAll(): void {
     this.keys.clear();
     this.justPressed.clear();
@@ -42,12 +62,25 @@ export class InputManager {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
     const code = e.code;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    // Form controls keep their keys, except Escape so the pause menu can always be closed.
+    if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && code !== 'Escape') return;
+
+    if (!this.enabled) {
+      if (!e.repeat && (code === 'Escape' || code === 'KeyP')) this.onPauseCallback?.();
+      return;
+    }
+
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(code)) {
       e.preventDefault();
+    }
+
+    // OS auto-repeat of a key we never saw go down (held before we attached / before resume)
+    // is not a fresh press. Movement/sprint keys are adopted as held so movement continues.
+    if (e.repeat && !this.keys.has(code)) {
+      if (HOLD_ONLY_KEYS.has(code)) this.keys.add(code);
+      return;
     }
 
     if (!this.keys.has(code)) {
@@ -55,19 +88,42 @@ export class InputManager {
       if (code === 'Escape' || code === 'KeyP') {
         this.onPauseCallback?.();
       }
-      if (code === 'KeyC' || code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4') {
-        if (code === 'KeyC') this.onCameraCallback?.();
-      }
+      if (code === 'KeyC') this.onCameraCallback?.();
     }
     this.keys.add(code);
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
+    if (!this.enabled) return;
     const code = e.code;
     if (this.keys.has(code)) {
       this.justReleased.add(code);
     }
     this.keys.delete(code);
+  }
+
+  private readPad(): Gamepad | null {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return null;
+    const pads = Array.from(navigator.getGamepads() || []);
+    return pads.find((g): g is Gamepad => !!g && g.connected) || null;
+  }
+
+  private padButtonsNow(gp: Gamepad | null): Set<number> {
+    const now = new Set<number>();
+    gp?.buttons.forEach((b, i) => {
+      if (b?.pressed) now.add(i);
+    });
+    return now;
+  }
+
+  /**
+   * Poll only the gamepad Start button (pause toggle). Call on frames where sample() is not
+   * called (e.g. while paused) so Start can also resume and held buttons don't fire on resume.
+   */
+  public pollSystemButtons(): void {
+    const padNow = this.padButtonsNow(this.readPad());
+    if (padNow.has(PAD_START) && !this.prevPadButtons.has(PAD_START)) this.onPauseCallback?.();
+    this.prevPadButtons = padNow;
   }
 
   public sample(dt: number): ControlInput {
@@ -99,21 +155,28 @@ export class InputManager {
     let chip = this.keys.has('KeyR');
     let skillJP = this.justPressed.has('KeyF');
 
-    // Optional Gamepad API polling
-    const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
-    const gp = pads[0];
-    if (gp && gp.connected) {
+    // Optional Gamepad API polling (first connected pad; buttons are edge-detected per frame)
+    const gp = this.readPad();
+    const padNow = this.padButtonsNow(gp);
+    if (gp) {
+      const jp = (i: number) => padNow.has(i) && !this.prevPadButtons.has(i);
       const deadzone = 0.2;
       if (Math.abs(gp.axes[0] || 0) > deadzone) moveX = gp.axes[0];
       if (Math.abs(gp.axes[1] || 0) > deadzone) moveZ = gp.axes[1];
       if ((gp.buttons[7]?.value || 0) > 0.35) sprint = true; // RT
-      if (gp.buttons[0]?.pressed) pass = true; // A
-      if (gp.buttons[1]?.pressed) shoot = true; // B
-      if (gp.buttons[2]?.pressed) lob = true; // X
-      if (gp.buttons[3]?.pressed) through = true; // Y
-      if (gp.buttons[4]?.pressed) switchJP = true; // LB
-      if (gp.buttons[5]?.pressed) finesse = true; // RB
+      if (padNow.has(0)) pass = true; // A
+      if (jp(0)) passJP = true;
+      if (padNow.has(1)) shoot = true; // B
+      if (padNow.has(2)) lob = true; // X
+      if (jp(2)) lobJP = true;
+      if (padNow.has(3)) through = true; // Y
+      if (jp(3)) throughJP = true;
+      if (jp(4)) switchJP = true; // LB
+      if (padNow.has(5)) finesse = true; // RB
+      if (jp(10)) skillJP = true; // RS click
+      if (jp(PAD_START)) this.onPauseCallback?.(); // Start
     }
+    this.prevPadButtons = padNow;
 
     if (shoot) {
       this.shootHoldTime = Math.min(1.2, this.shootHoldTime + dt);

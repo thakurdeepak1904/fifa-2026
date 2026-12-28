@@ -1,7 +1,11 @@
 [Desktop Entry]
+# Template: @APPDIR@ is replaced with the checkout's absolute path by
+#   ./start-desktop.sh --install-desktop-entry
+# (which writes the filled-in entry to ~/.local/share/applications/).
 Type=Application
 Name=FIFA 2026 Desktop Edition
 Comment=3D football simulation with World Cup 2026, Career Mode, Penalty Shootout, and Skill Games
-Exec=/home/antigravity/fifa-2026-desktop/start-desktop.sh
+Exec=@APPDIR@/start-desktop.sh
+Path=@APPDIR@
 Terminal=false
 Categories=Game;SportsGame;
