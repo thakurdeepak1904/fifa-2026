@@ -91,7 +91,14 @@ function applyCareerCustomizations(save: SaveData, team: TeamData): TeamData {
 }
 
 function careerTeamFor(save: SaveData, career: CareerState, teamId: string): TeamData {
-  return applyCareerCustomizations(save, getCareerTeam(career, teamId));
+  const team = getCareerTeam(career, teamId);
+  // Once the XI was picked in the career Lineup tab (which can include signings), that lineup is used as is;
+  // only the Squad Builder tactics still apply.
+  if (teamId === career.teamId && career.customLineup) {
+    const tac = save.customTactics[team.id];
+    return { ...team, defaultTactics: tac ? { ...tac } : team.defaultTactics };
+  }
+  return applyCareerCustomizations(save, team);
 }
 
 interface ErrorBoundaryProps {
