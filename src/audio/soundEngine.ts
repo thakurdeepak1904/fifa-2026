@@ -6,6 +6,7 @@ class SoundEngine {
   private crowdGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private crowdRunning = false;
+  private crowdSrc: AudioBufferSourceNode | null = null;
   private settings: GameSettings | null = null;
 
   public applySettings(settings: GameSettings): void {
@@ -39,7 +40,20 @@ class SoundEngine {
 
       if (this.settings) this.applySettings(this.settings);
     } catch {
+      // Close a context that was created before the failure so it is not orphaned
+      // (browsers cap the number of live AudioContexts).
+      const ctx = this.ctx as AudioContext | null;
+      if (ctx) {
+        try {
+          void ctx.close().catch(() => {});
+        } catch {
+          /* ignore */
+        }
+      }
       this.ctx = null;
+      this.masterGain = null;
+      this.crowdGain = null;
+      this.sfxGain = null;
     }
   }
 
@@ -69,9 +83,28 @@ class SoundEngine {
       src.connect(filter);
       filter.connect(this.crowdGain);
       src.start();
+      this.crowdSrc = src;
       this.crowdRunning = true;
     } catch {
       // ignore audio failures in restricted environments
+    }
+  }
+
+  /** Stop the looping stadium crowd (called when the match screen unmounts). */
+  public stopCrowd(): void {
+    const src = this.crowdSrc;
+    this.crowdSrc = null;
+    this.crowdRunning = false;
+    if (!src) return;
+    try {
+      src.stop();
+    } catch {
+      /* already stopped */
+    }
+    try {
+      src.disconnect();
+    } catch {
+      /* ignore */
     }
   }
 
@@ -87,44 +120,52 @@ class SoundEngine {
   public playUiClick(): void {
     this.init();
     if (!this.ctx || !this.sfxGain || this.settings?.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(620, now);
-    osc.frequency.exponentialRampToValueAtTime(340, now + 0.05);
-    g.gain.setValueAtTime(0.08, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
-    osc.connect(g);
-    g.connect(this.sfxGain);
-    osc.start(now);
-    osc.stop(now + 0.065);
+    try {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(620, now);
+      osc.frequency.exponentialRampToValueAtTime(340, now + 0.05);
+      g.gain.setValueAtTime(0.08, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      osc.connect(g);
+      g.connect(this.sfxGain);
+      osc.start(now);
+      osc.stop(now + 0.065);
+    } catch {
+      // ignore audio failures (callers navigate right after this)
+    }
   }
 
   public playTrophyFanfare(): void {
     this.init();
     if (!this.ctx || !this.sfxGain || this.settings?.muted) return;
-    const notes = [392, 523.25, 659.25, 783.99];
-    const now = this.ctx.currentTime;
-    notes.forEach((freq, idx) => {
-      if (!this.ctx || !this.sfxGain) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'sawtooth';
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = 1400;
-      const t = now + idx * 0.14;
-      osc.frequency.setValueAtTime(freq, t);
-      g.gain.setValueAtTime(0.001, t);
-      g.gain.linearRampToValueAtTime(0.11, t + 0.05);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
-      osc.connect(filter);
-      filter.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(t);
-      osc.stop(t + 0.9);
-    });
+    try {
+      const notes = [392, 523.25, 659.25, 783.99];
+      const now = this.ctx.currentTime;
+      notes.forEach((freq, idx) => {
+        if (!this.ctx || !this.sfxGain) return;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 1400;
+        const t = now + idx * 0.14;
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.11, t + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(this.sfxGain);
+        osc.start(t);
+        osc.stop(t + 0.9);
+      });
+    } catch {
+      // ignore audio failures
+    }
   }
 
   private playOne(type: AudioEvent['type'], intensity: number): void {

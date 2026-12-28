@@ -510,7 +510,10 @@ export class StadiumRenderer {
       }
 
       const rfPlayer = replayFrame?.players.find((rp) => rp.id === p.id);
-      const visible = !p.subbedOut && !(rfPlayer ? rfPlayer.redCarded : p.redCarded);
+      // In a replay, go by the frame: a player who wasn't on the pitch then (came on later, or was already off) is hidden.
+      const visible = replayFrame
+        ? Boolean(rfPlayer) && !rfPlayer!.redCarded && !rfPlayer!.subbedOut
+        : !p.subbedOut && !p.redCarded;
       rig.root.visible = visible;
       if (!visible) continue;
 
@@ -599,7 +602,8 @@ export class StadiumRenderer {
       targetPos.set(bPos.x * 0.86, 15.5, 25.5 + bPos.z * 0.48);
       targetLook.set(bPos.x, 0.8, bPos.z * 0.75);
     } else if (mode === 'pro') {
-      const dir = state.homeAttackDir;
+      // Sit behind the ball relative to the user's attacking direction (home when spectating).
+      const dir = state.settings.controlSide === 'away' ? -state.homeAttackDir : state.homeAttackDir;
       targetPos.set(bPos.x - dir * 16.5, 8.2, bPos.z * 0.85);
       targetLook.set(bPos.x + dir * 14, 1.0, bPos.z * 0.65);
     } else {
@@ -625,15 +629,33 @@ export class StadiumRenderer {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    this.renderer.dispose();
+    // material.dispose() does not release its textures in three.js, so collect them first.
+    const textures = new Set<THREE.Texture>();
     this.scene.traverse((obj) => {
-      if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
-      const mat = (obj as THREE.Mesh).material;
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+      const mat = mesh.material;
       if (mat) {
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else mat.dispose();
+        const mats = Array.isArray(mat) ? mat : [mat];
+        for (const m of mats) {
+          for (const v of Object.values(m)) {
+            if (v instanceof THREE.Texture) textures.add(v);
+          }
+          m.dispose();
+        }
       }
     });
+    textures.forEach((t) => t.dispose());
+    this.adBoardTex = null;
+    this.playerRigs.clear();
+    this.renderer.dispose();
+    try {
+      this.renderer.forceContextLoss();
+    } catch {
+      /* context may already be gone */
+    }
+    this.renderer.domElement.remove();
   }
 }

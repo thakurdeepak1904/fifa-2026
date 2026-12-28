@@ -49,6 +49,36 @@ export function createDefaultSave(): SaveData {
   };
 }
 
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+// A tournament/career is only kept when it has every field the UI dereferences; a truncated,
+// hand-edited or imported save with a partial object is dropped instead of crashing the app.
+function isValidTournament(t: unknown): t is SaveData['tournament'] {
+  return isObj(t)
+    && Array.isArray(t.matches)
+    && Array.isArray(t.teamIds)
+    && isObj(t.groups)
+    && typeof t.userTeamId === 'string'
+    && typeof t.currentStage === 'string'
+    && isObj(t.topScorers)
+    && isObj(t.cleanSheets);
+}
+
+function isValidCareer(c: unknown): c is SaveData['career'] {
+  return isObj(c)
+    && Array.isArray(c.fixtures)
+    && Array.isArray(c.leagueTeamIds)
+    && typeof c.teamId === 'string'
+    && typeof c.season === 'number'
+    && typeof c.currentMatchday === 'number'
+    && Array.isArray(c.youthProspects)
+    && Array.isArray(c.inbox)
+    && Array.isArray(c.transferHistory)
+    && Array.isArray(c.trophies)
+    && isObj(c.customTeams)
+    && isObj(c.topScorers);
+}
+
 export function sanitizeSaveData(raw: unknown): SaveData {
   const base = createDefaultSave();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -94,14 +124,10 @@ export function sanitizeSaveData(raw: unknown): SaveData {
     version: 1,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : base.updatedAt,
     settings: mergedSettings,
-    tournament: obj.tournament && typeof obj.tournament === 'object' && Array.isArray((obj.tournament as { matches?: unknown }).matches)
-      ? obj.tournament
-      : null,
-    career: obj.career && typeof obj.career === 'object' && Array.isArray((obj.career as { fixtures?: unknown }).fixtures)
-      ? obj.career
-      : null,
-    customTactics: obj.customTactics && typeof obj.customTactics === 'object' ? obj.customTactics : {},
-    customSquads: obj.customSquads && typeof obj.customSquads === 'object' ? obj.customSquads : {},
+    tournament: isValidTournament(obj.tournament) ? obj.tournament : null,
+    career: isValidCareer(obj.career) ? obj.career : null,
+    customTactics: isObj(obj.customTactics) ? (obj.customTactics as SaveData['customTactics']) : {},
+    customSquads: isObj(obj.customSquads) ? (obj.customSquads as SaveData['customSquads']) : {},
     skillHighScores: {
       shooting: safeNum(scores.shooting),
       freekick: safeNum(scores.freekick),
@@ -134,7 +160,11 @@ export async function loadSaveData(): Promise<SaveData> {
 export async function persistSaveData(data: SaveData): Promise<{ ok: boolean; error?: string }> {
   const stamped: SaveData = { ...data, updatedAt: new Date().toISOString() };
   if (typeof window !== 'undefined' && window.fifaDesktop?.isDesktop) {
-    return window.fifaDesktop.writeSave(stamped);
+    try {
+      return await window.fifaDesktop.writeSave(stamped);
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
   }
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stamped));
@@ -146,7 +176,11 @@ export async function persistSaveData(data: SaveData): Promise<{ ok: boolean; er
 
 export async function clearSaveData(): Promise<void> {
   if (typeof window !== 'undefined' && window.fifaDesktop?.isDesktop) {
-    await window.fifaDesktop.clearSave();
+    try {
+      await window.fifaDesktop.clearSave();
+    } catch {
+      // ignore: same contract as the browser path (never rejects)
+    }
     return;
   }
   try {

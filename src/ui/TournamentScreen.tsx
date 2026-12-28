@@ -111,7 +111,7 @@ export const TournamentScreen: React.FC<TournamentScreenProps> = ({
               </button>
             </>
           )}
-          <button className="btn btn-danger" onClick={() => onUpdateTournament(null)}>
+          <button className="btn btn-danger" onClick={() => { if (window.confirm('Abandon this World Cup? All progress will be lost.')) onUpdateTournament(null); }}>
             <Trash2 size={15} /> New Tournament
           </button>
         </div>

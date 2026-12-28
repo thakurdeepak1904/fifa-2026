@@ -45,8 +45,69 @@ const NAME_POOLS: Record<string, { first: string[]; last: string[] }> = {
   SEN: { first: ['S.', 'K.', 'I.', 'P.', 'N.', 'E.', 'M.', 'A.', 'L.', 'B.', 'F.', 'C.'], last: ['Mane', 'Koulibaly', 'Sarr', 'Gueye', 'Mendy', 'Jackson', 'Diallo', 'Niakhate', 'Camara', 'Dia', 'Ndiaye', 'Jakobs', 'Sabaly', 'Sarr P.', 'Ciss', 'Dieng', 'Kouyate', 'Dieng S.'] },
   NGA: { first: ['V.', 'A.', 'W.', 'C.', 'S.', 'K.', 'O.', 'F.', 'T.', 'M.', 'I.', 'S.'], last: ['Osimhen', 'Lookman', 'Ndidi', 'Iwobi', 'Chukwueze', 'Bassey', 'Ekong', 'Nwabali', 'Boniface', 'Simon', 'Aina', 'Onyeka', 'Sanusi', 'Ajayi', 'Iheanacho', 'Moffi', 'Aribo', 'Uzoho'] },
   AUS: { first: ['M.', 'H.', 'J.', 'A.', 'C.', 'K.', 'G.', 'R.', 'B.', 'S.', 'L.', 'N.'], last: ['Ryan', 'Souttar', 'Irvine', 'Baccus', 'Goodwin', 'Boyle', 'Duke', 'Behich', 'Rowles', 'Atkinson', 'Metcalfe', 'McGree', 'Leckie', 'Bos', 'Burgess', 'Tilio', 'Yengi', 'Gauci'] },
-  DEFAULT: { first: ['A.', 'M.', 'L.', 'D.', 'S.', 'R.', 'K.', 'J.', 'E.', 'N.', 'P.', 'T.'], last: ['Vargas', 'Novak', 'Kovac', 'Petrov', 'Sorensen', 'Lindholm', 'Keller', 'Vance', 'Costa', 'Bauer', 'Marek', 'Olsen', 'Santos', 'Weber', 'Ferreira', 'Haddad', 'Jansen', 'Berg'] },
+  // Fictional pool for teams without a dedicated one; each such team draws its own seeded squad from it.
+  DEFAULT: {
+    first: ['A.', 'M.', 'L.', 'D.', 'S.', 'R.', 'K.', 'J.', 'E.', 'N.', 'P.', 'T.', 'B.', 'C.', 'F.', 'G.', 'H.', 'I.', 'O.', 'V.'],
+    last: [
+      'Vargas', 'Novak', 'Kovac', 'Petrov', 'Sorensen', 'Lindholm', 'Keller', 'Vance', 'Costa', 'Bauer', 'Marek', 'Olsen',
+      'Santos', 'Weber', 'Ferreira', 'Haddad', 'Jansen', 'Berg', 'Moreno', 'Lund', 'Dahl', 'Kral', 'Horvat', 'Nyberg',
+      'Varga', 'Mensah', 'Ortega', 'Blom', 'Strand', 'Brandt', 'Duarte', 'Hoffer', 'Ivanic', 'Lagos', 'Mertens', 'Navas',
+      'Okafor', 'Pires', 'Quist', 'Rask', 'Sutter', 'Tamas', 'Ulloa', 'Voss', 'Wendt', 'Yilmaz', 'Zeller', 'Aalto',
+    ],
+  },
 };
+
+/**
+ * Names for an 18-man squad (index = player slot). Stars keep their names; every other player gets a
+ * unique name that never reuses a star's surname. Dedicated pools keep their (initial, surname) pairs in
+ * order; teams on the DEFAULT pool get a team-specific seeded draw so rosters differ between teams.
+ * Uses its own random stream so player attributes are unaffected.
+ */
+function generateSquadNames(spec: RawTeamSpec, total: number): string[] {
+  const dedicated = Boolean(NAME_POOLS[spec.shortName]);
+  const pool = NAME_POOLS[spec.shortName] || NAME_POOLS.DEFAULT;
+  const nameRand = seededRand(hashStr(`${spec.id}:names`));
+  const stars = spec.stars ?? {};
+  const starNames = Object.values(stars).map((s) => s.name);
+  const starSurnames = new Set(starNames.map((n) => n.split(' ').slice(1).join(' ')));
+
+  let candidates = pool.last
+    .map((last, k) => ({ first: pool.first[k % pool.first.length], last }))
+    .filter((c, k, all) => !starSurnames.has(c.last) && all.findIndex((o) => o.last === c.last) === k);
+  if (!dedicated) {
+    for (let k = candidates.length - 1; k > 0; k--) {
+      const r = Math.floor(nameRand() * (k + 1));
+      [candidates[k], candidates[r]] = [candidates[r], candidates[k]];
+    }
+    candidates = candidates.map((c) => ({ ...c, first: pool.first[Math.floor(nameRand() * pool.first.length)] }));
+  }
+
+  const used = new Set(starNames);
+  const names: string[] = [];
+  let next = 0;
+  for (let i = 0; i < total; i++) {
+    const star = stars[i];
+    if (star) {
+      names.push(star.name);
+      continue;
+    }
+    let name = '';
+    for (let k = 0; k < candidates.length * pool.first.length; k++) {
+      const c = candidates[(next + k) % candidates.length];
+      const first = k < candidates.length ? c.first : pool.first[(i + k) % pool.first.length];
+      const n = `${first} ${c.last}`;
+      if (!used.has(n)) {
+        name = n;
+        next += k + 1;
+        break;
+      }
+    }
+    if (!name) name = `${pool.first[i % pool.first.length]} ${pool.last[i % pool.last.length]} ${i + 1}`;
+    used.add(name);
+    names.push(name);
+  }
+  return names;
+}
 
 interface RawTeamSpec {
   id: string;
@@ -398,7 +459,7 @@ function generatePlayer(
 
 function buildTeam(spec: RawTeamSpec): TeamData {
   const rand = seededRand(hashStr(spec.id));
-  const pool = NAME_POOLS[spec.shortName] || NAME_POOLS.DEFAULT;
+  const squadNames = generateSquadNames(spec, 18);
   const slots = FORMATIONS[spec.formation].slots;
 
   const benchPlan: Array<{ pos: Position; subPos: SubPosition; shirt: number }> = [
@@ -418,7 +479,7 @@ function buildTeam(spec: RawTeamSpec): TeamData {
   for (let i = 0; i < 11; i++) {
     const slot = slots[i];
     const star = spec.stars?.[i];
-    const name = star ? star.name : `${pool.first[i % pool.first.length]} ${pool.last[i % pool.last.length]}`;
+    const name = squadNames[i];
     const shirt = startingShirts[i];
     usedNumbers.add(shirt);
     const ovr = star ? star.ovr : clamp(spec.ovr + (rand() - 0.45) * 6, 65, 93);
@@ -431,7 +492,7 @@ function buildTeam(spec: RawTeamSpec): TeamData {
     let shirt = bp.shirt;
     while (usedNumbers.has(shirt)) shirt++;
     usedNumbers.add(shirt);
-    const name = `${pool.first[idx % pool.first.length]} ${pool.last[idx % pool.last.length]}`;
+    const name = squadNames[idx];
     const ovr = clamp(spec.ovr - 4 + (rand() - 0.5) * 5, 62, 88);
     players.push(generatePlayer(spec.id, spec.name, spec.ovr, idx, bp.pos, bp.subPos, shirt, name, ovr, rand));
   }
@@ -508,6 +569,10 @@ export function areKitsClashing(a: KitColors, b: KitColors, colorblindSafe = fal
   return colorDistance(a.primary, b.primary) < threshold;
 }
 
+const GK_OUTFIELD_MIN = 95;
+const GK_GK_MIN = 60;
+const GK_PALETTE = ['#22c55e', '#f59e0b', '#ec4899', '#06b6d4', '#a855f7', '#111111', '#f4f4f4', '#ef4444'];
+
 export function resolveMatchKits(
   homeTeam: TeamData,
   awayTeam: TeamData,
@@ -526,12 +591,23 @@ export function resolveMatchKits(
       ? { primary: '#132a46', secondary: '#e9c46a', shorts: '#132a46', socks: '#132a46', gkPrimary: '#e76f51', gkSecondary: '#111111', numberColor: '#f5f5f5' }
       : { primary: '#f4f6f8', secondary: '#1b2d5b', shorts: '#1b2d5b', socks: '#f4f6f8', gkPrimary: '#2ec4b6', gkSecondary: '#111111', numberColor: '#1b2d5b' };
   }
-  // Ensure GK kits don't clash with outfield
-  if (colorDistance(homeKit.gkPrimary, homeKit.primary) < 95 || colorDistance(homeKit.gkPrimary, awayKit.primary) < 95) {
-    homeKit.gkPrimary = '#22c55e';
-  }
-  if (colorDistance(awayKit.gkPrimary, awayKit.primary) < 95 || colorDistance(awayKit.gkPrimary, homeKit.primary) < 95) {
-    awayKit.gkPrimary = '#f59e0b';
-  }
+  // Ensure GK kits stay clear of both outfield kits and of each other (Law 4). A replacement colour
+  // is checked too; if no palette colour meets every constraint, take the one that comes closest.
+  const outfield = [homeKit.primary, awayKit.primary];
+  const minDist = (c: string, others: string[]) => Math.min(...others.map((o) => colorDistance(c, o)));
+  const pickGk = (current: string, ok: (c: string) => boolean, score: (c: string) => number): string => {
+    if (ok(current)) return current;
+    return GK_PALETTE.find(ok) ?? GK_PALETTE.reduce((best, c) => (score(c) > score(best) ? c : best), GK_PALETTE[0]);
+  };
+  homeKit.gkPrimary = pickGk(
+    homeKit.gkPrimary,
+    (c) => minDist(c, outfield) >= GK_OUTFIELD_MIN,
+    (c) => minDist(c, outfield),
+  );
+  awayKit.gkPrimary = pickGk(
+    awayKit.gkPrimary,
+    (c) => minDist(c, outfield) >= GK_OUTFIELD_MIN && colorDistance(c, homeKit.gkPrimary) >= GK_GK_MIN,
+    (c) => Math.min(minDist(c, outfield), colorDistance(c, homeKit.gkPrimary) * (GK_OUTFIELD_MIN / GK_GK_MIN)),
+  );
   return { homeKit, awayKit };
 }

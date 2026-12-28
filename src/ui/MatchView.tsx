@@ -36,9 +36,22 @@ interface MatchViewProps {
   onExit: () => void;
   onFinishMatch: (summary: MatchResultSummary) => void;
   onToggleMute: () => void;
+  /** Menu command (Electron menu): each new `seq` toggles pause or cycles the camera once. */
+  command?: { type: 'pause' | 'camera'; seq: number };
 }
 
 const CAMERA_CYCLE: CameraMode[] = ['tele', 'dynamic', 'pro', 'tactical'];
+
+/** Match-clock second at which the current period ends (mirrors the check in engine stepMatch). */
+function periodEndSeconds(s: MatchState): number {
+  return s.period === 1
+    ? (45 + Math.ceil(s.stoppageMinutes)) * 60
+    : s.period === 2
+    ? (90 + Math.ceil(s.stoppageMinutes)) * 60
+    : s.period === 3
+    ? (105 + Math.ceil(s.stoppageMinutes * 0.5)) * 60
+    : (120 + Math.ceil(s.stoppageMinutes * 0.5)) * 60;
+}
 
 export const MatchView: React.FC<MatchViewProps> = ({
   homeTeam,
@@ -49,6 +62,7 @@ export const MatchView: React.FC<MatchViewProps> = ({
   onExit,
   onFinishMatch,
   onToggleMute,
+  command,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<MatchState | null>(null);
@@ -56,6 +70,8 @@ export const MatchView: React.FC<MatchViewProps> = ({
   const inputRef = useRef<InputManager | null>(null);
   const pausedRef = useRef(false);
   const finishedSentRef = useRef(false);
+  const resultSentRef = useRef(false);
+  const lastCommandSeqRef = useRef<number | undefined>(command?.seq);
 
   const [paused, setPaused] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>(matchSettings.camera);
@@ -77,6 +93,7 @@ export const MatchView: React.FC<MatchViewProps> = ({
     }
     stateRef.current = ms;
     finishedSentRef.current = false;
+    resultSentRef.current = false;
 
     const input = new InputManager();
     input.setScheme(appSettings.controlScheme);
@@ -145,6 +162,10 @@ export const MatchView: React.FC<MatchViewProps> = ({
       lastTime = now;
 
       const s = stateRef.current;
+      if (pausedRef.current) {
+        // Keep polling the gamepad Start button so it can resume play.
+        input.pollSystemButtons();
+      }
       if (s && !pausedRef.current) {
         const inp = input.sample(dt);
         stepMatch(s, dt, inp);
@@ -179,6 +200,8 @@ export const MatchView: React.FC<MatchViewProps> = ({
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onResize);
       input.detach();
+      inputRef.current = null;
+      soundEngine.stopCrowd();
       rendererRef.current?.dispose();
       rendererRef.current = null;
       delete (window as unknown as Record<string, unknown>).__FIFA_MATCH_DEBUG__;
@@ -189,8 +212,42 @@ export const MatchView: React.FC<MatchViewProps> = ({
     soundEngine.applySettings(appSettings);
   }, [appSettings]);
 
+  // Electron menu commands (Game > Pause / Resume, View > Cycle Camera).
+  useEffect(() => {
+    if (!command || command.seq === lastCommandSeqRef.current) return;
+    lastCommandSeqRef.current = command.seq;
+    if (command.type === 'pause') {
+      const cur = stateRef.current;
+      if (!cur || cur.phase === 'fulltime') return;
+      setPaused((p) => !p);
+    } else if (command.type === 'camera') {
+      setCameraMode((prev) => CAMERA_CYCLE[(CAMERA_CYCLE.indexOf(prev) + 1) % CAMERA_CYCLE.length]);
+    }
+  }, [command?.seq, command?.type]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Gameplay input is off while the pause menu or a break/full-time overlay is shown, so keys
+  // used in menus keep their default behaviour and never leak into play on resume.
+  const curPhase = stateRef.current?.phase;
+  const inputEnabled = !paused && curPhase !== 'halftime' && curPhase !== 'extra-time-break' && curPhase !== 'fulltime';
+  useEffect(() => {
+    inputRef.current?.setEnabled(inputEnabled);
+  }, [inputEnabled]);
+
+  const sendResultOnce = (sum: MatchResultSummary) => {
+    if (resultSentRef.current) return;
+    resultSentRef.current = true;
+    onFinishMatch(sum);
+  };
+
   const s = stateRef.current;
-  if (!s) return null;
+  if (!s) {
+    // Render the mount point on the first pass so the setup effect can build the 3D renderer.
+    return (
+      <div className="match-container" data-testid="match-view">
+        <div className="webgl-mount" ref={mountRef} />
+      </div>
+    );
+  }
 
   const controlled = s.players.find((p) => p.id === s.controlledPlayerId);
   const homePossTotal = s.stats.home.possessionTime + s.stats.away.possessionTime;
@@ -499,14 +556,15 @@ export const MatchView: React.FC<MatchViewProps> = ({
 
             {pauseTab === 'menu' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <button className="btn" onClick={() => { setPaused(false); startInstantReplay(s, s.phase === 'live' ? 'live' : 'kickoff'); }}>
+                <button className="btn" onClick={() => { setPaused(false); startInstantReplay(s); }}>
                   <RotateCcw size={16} /> Watch Instant Replay (Last 5s)
                 </button>
                 <button className="btn" onClick={() => { setPaused(false); setCameraMode((prev) => CAMERA_CYCLE[(CAMERA_CYCLE.indexOf(prev) + 1) % CAMERA_CYCLE.length]); }}>
                   <Camera size={16} /> Camera Mode: {cameraMode.toUpperCase()}
                 </button>
                 <button className="btn" onClick={() => {
-                  s.clockSeconds = s.period === 1 ? 45 * 60 + 60 : 90 * 60 + 60;
+                  // Jump to the end of the current period (incl. stoppage); never rewind the clock.
+                  s.clockSeconds = Math.max(s.clockSeconds, periodEndSeconds(s));
                   setPaused(false);
                 }}>
                   <FastForward size={16} /> Skip to End of Half
@@ -698,11 +756,11 @@ export const MatchView: React.FC<MatchViewProps> = ({
               <button
                 id="btn-finish-match"
                 className="btn btn-primary btn-lg"
-                onClick={() => onFinishMatch(summary)}
+                onClick={() => sendResultOnce(summary)}
               >
                 Continue
               </button>
-              <button className="btn" onClick={onExit}>Main Menu</button>
+              <button className="btn" onClick={() => sendResultOnce(summary)}>Main Menu</button>
             </div>
           </div>
         </div>

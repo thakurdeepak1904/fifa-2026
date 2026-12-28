@@ -14,6 +14,10 @@ interface SquadBuilderScreenProps {
   onNotify: (msg: string) => void;
 }
 
+// A saved role (captain / set-piece taker) must belong to a starter; otherwise fall back to the default or the first starter.
+const pickRole = (saved: string | undefined, fallback: string, starters: string[]) =>
+  saved && starters.includes(saved) ? saved : starters.includes(fallback) ? fallback : starters[0] || fallback;
+
 export const SquadBuilderScreen: React.FC<SquadBuilderScreenProps> = ({
   save,
   onSaveSquad,
@@ -27,10 +31,10 @@ export const SquadBuilderScreen: React.FC<SquadBuilderScreenProps> = ({
 
   const [startingIds, setStartingIds] = useState<string[]>(() => savedSquad?.startingIds || [...baseTeam.startingIds]);
   const [benchIds, setBenchIds] = useState<string[]>(() => savedSquad?.benchIds || [...baseTeam.benchIds]);
-  const [captainId, setCaptainId] = useState<string>(() => savedSquad?.captainId || baseTeam.captainId);
-  const [penaltyTakerId, setPenaltyTakerId] = useState<string>(() => savedSquad?.penaltyTakerId || baseTeam.penaltyTakerId);
-  const [freeKickTakerId, setFreeKickTakerId] = useState<string>(() => savedSquad?.freeKickTakerId || baseTeam.freeKickTakerId);
-  const [cornerTakerId, setCornerTakerId] = useState<string>(() => savedSquad?.cornerTakerId || baseTeam.cornerTakerId);
+  const [captainId, setCaptainId] = useState<string>(() => pickRole(savedSquad?.captainId, baseTeam.captainId, savedSquad?.startingIds || baseTeam.startingIds));
+  const [penaltyTakerId, setPenaltyTakerId] = useState<string>(() => pickRole(savedSquad?.penaltyTakerId, baseTeam.penaltyTakerId, savedSquad?.startingIds || baseTeam.startingIds));
+  const [freeKickTakerId, setFreeKickTakerId] = useState<string>(() => pickRole(savedSquad?.freeKickTakerId, baseTeam.freeKickTakerId, savedSquad?.startingIds || baseTeam.startingIds));
+  const [cornerTakerId, setCornerTakerId] = useState<string>(() => pickRole(savedSquad?.cornerTakerId, baseTeam.cornerTakerId, savedSquad?.startingIds || baseTeam.startingIds));
   const [tactics, setTactics] = useState<TeamTactics>(() => savedTactics ? { ...savedTactics } : { ...baseTeam.defaultTactics });
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
@@ -39,12 +43,13 @@ export const SquadBuilderScreen: React.FC<SquadBuilderScreenProps> = ({
     const t = getTeamById(id);
     const sq = save.customSquads[id];
     const tac = save.customTactics[id];
-    setStartingIds(sq?.startingIds || [...t.startingIds]);
+    const starters = sq?.startingIds || [...t.startingIds];
+    setStartingIds(starters);
     setBenchIds(sq?.benchIds || [...t.benchIds]);
-    setCaptainId(sq?.captainId || t.captainId);
-    setPenaltyTakerId(sq?.penaltyTakerId || t.penaltyTakerId);
-    setFreeKickTakerId(sq?.freeKickTakerId || t.freeKickTakerId);
-    setCornerTakerId(sq?.cornerTakerId || t.cornerTakerId);
+    setCaptainId(pickRole(sq?.captainId, t.captainId, starters));
+    setPenaltyTakerId(pickRole(sq?.penaltyTakerId, t.penaltyTakerId, starters));
+    setFreeKickTakerId(pickRole(sq?.freeKickTakerId, t.freeKickTakerId, starters));
+    setCornerTakerId(pickRole(sq?.cornerTakerId, t.cornerTakerId, starters));
     setTactics(tac ? { ...tac } : { ...t.defaultTactics });
     setSelectedId(null);
   };
@@ -75,6 +80,16 @@ export const SquadBuilderScreen: React.FC<SquadBuilderScreenProps> = ({
       [nextBench[b1], nextStart[s2]] = [nextStart[s2], nextBench[b1]];
     } else if (b1 >= 0 && b2 >= 0) {
       [nextBench[b1], nextBench[b2]] = [nextBench[b2], nextBench[b1]];
+    }
+    // A starter sent to the bench hands every role (captain / set pieces) to the player replacing them
+    const outId = s1 >= 0 && b2 >= 0 ? selectedId : b1 >= 0 && s2 >= 0 ? clickedId : null;
+    const inId = outId === selectedId ? clickedId : selectedId;
+    if (outId) {
+      const pass = (cur: string) => (cur === outId ? inId : cur);
+      setCaptainId(pass);
+      setPenaltyTakerId(pass);
+      setFreeKickTakerId(pass);
+      setCornerTakerId(pass);
     }
     setStartingIds(nextStart);
     setBenchIds(nextBench);

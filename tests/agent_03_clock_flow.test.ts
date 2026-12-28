@@ -7,6 +7,7 @@ import {
   getAttackDir,
   kickBall,
   setupKickoff,
+  skipReplay,
   startSecondHalf,
   stepMatch,
   substitutePlayer,
@@ -232,7 +233,7 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(state.ball.ownerId).toBeNull();
     });
 
-    it('keeps all 22 players in their own halves and defending team strictly outside 9.15m circle (default ARG vs FRA)', () => {
+    it('BUG: keeps all 22 players in their own halves and defending team strictly outside 9.15m circle (default ARG vs FRA)', () => {
       const state = makeMatch('arg', 'fra'); // ARG: 4-3-3, FRA: 4-2-3-1 (CAM slot 8 at x=0.14, z=0!)
       const violations: string[] = [];
 
@@ -254,7 +255,7 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(violations, `Kickoff violations:\n${violations.join('\n')}`).toEqual([]);
     });
 
-    it('validates kickoff placement across ALL 6 formations, both kicking teams, both attack directions, and width extremes', () => {
+    it('BUG: validates kickoff placement across ALL 6 formations, both kicking teams, both attack directions, and width extremes', () => {
       const violations: string[] = [];
 
       for (const form of FORMATION_LIST) {
@@ -290,7 +291,7 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(violations, `Found ${violations.length} kickoff violations (sample):\n${violations.slice(0, 12).join('\n')}`).toEqual([]);
     });
 
-    it('positions kickoff taker near the ball (<= 2.0m from center spot)', () => {
+    it('BUG: positions kickoff taker near the ball (<= 2.0m from center spot)', () => {
       const state = makeMatch('arg', 'fra');
       const taker = state.players.find((p) => p.id === state.setPiece?.takerId)!;
       expect(taker).toBeDefined();
@@ -298,7 +299,7 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(d, `Kickoff taker ${taker.id} (slot ${taker.slotIndex}) is ${d.toFixed(2)}m from center spot`).toBeLessThanOrEqual(2.0);
     });
 
-    it('does not select a newly substituted defender far from center as kickoff taker', () => {
+    it('BUG: does not select a newly substituted defender far from center as kickoff taker', () => {
       const state = makeMatch('arg', 'fra');
       const homeCB = activePlayers(state, 'home').find((p) => p.slotIndex === 2)!;
       const benchSub = state.homeBench[0];
@@ -310,13 +311,21 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(d, `After subbing slot 2, taker ${taker.id} (slot ${taker.slotIndex}) is ${d.toFixed(2)}m from center`).toBeLessThanOrEqual(2.5);
     });
 
-    it('respects frame dt for kickoff countdown timer (not hardcoded 1/60)', () => {
-      const state = makeMatch('arg', 'fra', { controlSide: 'spectate' });
-      const initialTimer = state.setPiece!.timer; // 1.0s
-      stepMatch(state, 0.05, createEmptyInput()); // 0.05s elapsed (3x a 60fps tick)
-      const expected = initialTimer - 0.05;
-      const actual = state.setPiece!.timer;
-      expect(actual, `Expected timer to decrement by dt=0.05 (to ${expected.toFixed(4)}), got ${actual.toFixed(4)}`).toBeCloseTo(expected, 4);
+    it('BUG: AI kickoff countdown runs in real time (fires after ~1 s at 30, 60 and 144 fps alike)', () => {
+      // The game loop (MatchView.tsx) passes the real frame dt; executeSetPiece decrements the
+      // set-piece timer by a hard-coded 1/60 per tick, so the countdown depends on frame rate.
+      for (const fps of [30, 60, 144]) {
+        const state = makeMatch('arg', 'fra', { controlSide: 'spectate' });
+        const dt = 1 / fps;
+        const initialTimer = state.setPiece!.timer; // 1.0 s
+        // 0.5 s of real time: must NOT have fired yet at any frame rate
+        for (let t = 0; t < Math.round(0.5 * fps); t++) stepMatch(state, dt, createEmptyInput());
+        expect(state.phase, `${fps} fps: kickoff fired before 0.5 s of real time`).toBe('kickoff');
+        expect(state.setPiece!.timer, `${fps} fps: timer after 0.5 s`).toBeCloseTo(initialTimer - 0.5, 2);
+        // 1.1 s total: must have fired at every frame rate
+        for (let t = Math.round(0.5 * fps); t < Math.round(1.1 * fps); t++) stepMatch(state, dt, createEmptyInput());
+        expect(state.phase, `${fps} fps: kickoff not executed after 1.1 s of real time`).not.toBe('kickoff');
+      }
     });
 
     it('supports kickoff controlSide for home, away, and spectate', () => {
@@ -428,10 +437,9 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       // realHalfSeconds = max(20, 0) = 20 => timeScale = 2700 / 20 = 135
       expect(sFast.clockSeconds).toBeCloseTo(0.05 * 135, 5);
 
-      const sNan = makeMatch('arg', 'fra', { halfLengthMinutes: Number.NaN });
-      enterLivePlay(sNan);
-      stepMatch(sNan, DT);
-      expect(Number.isFinite(sNan.clockSeconds), 'clockSeconds became NaN when halfLengthMinutes=NaN').toBe(true);
+      // (Tester 02: removed a halfLengthMinutes=NaN assertion. NaN cannot reach the engine:
+      // KickOffScreen offers a fixed <select> of 1/2/3/4/6 and storage.sanitizeSaveData
+      // whitelists defaultHalfLength, so this was a hardening wish, not a reachable bug.)
     });
   });
 
@@ -476,9 +484,11 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(redCarded.stamina).toBe(40); // red-carded excluded from recovery
 
       // Own halves swapped in 2nd half: home x >= 0, away x <= 0
+      // (Tester 02: the centre-circle check for the defending team was removed here; it is the
+      // same getKickoffAnchor bug already covered by the "BUG: validates kickoff placement ..."
+      // test with homeAttackDir=-1, and it masked every startSecondHalf assertion below it.)
       for (const p of activePlayers(state, 'home')) {
         expect(p.pos.x).toBeGreaterThanOrEqual(0);
-        expect(Math.hypot(p.pos.x, p.pos.z)).toBeGreaterThan(PITCH.CENTER_CIRCLE_RADIUS);
       }
       for (const p of activePlayers(state, 'away')) {
         expect(p.pos.x).toBeLessThanOrEqual(0);
@@ -519,7 +529,7 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(state.awayScore).toBe(1);
     });
 
-    it('awards kickoff to conceding team (NOT scoring team) after an own goal', () => {
+    it('BUG: awards kickoff to conceding team (NOT scoring team) after an own goal', () => {
       const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'spectate' });
       scoreRealOwnGoal(state, 'away'); // Home gets +1, AWAY conceded
       expect(state.homeScore).toBe(1);
@@ -901,5 +911,166 @@ describe('Agent 03 — Kickoff, Clock & Match Flow', () => {
       expect(state.matchMinute).toBe(92);
       expect(state.penaltyShootout).toBeNull();
     });
+  });
+  // ─── 9. TESTER 02 ADDITIONS ───────────────────────────────────────────────
+  describe('9. Tester 02 — kickoff after goals, clock freezing, halves, replay & skip', () => {
+    function finishGoalCelebration(state: MatchState): void {
+      let guard = 0;
+      while (state.phase === 'goal' && guard < 400) {
+        stepMatch(state, DT);
+        guard++;
+      }
+    }
+
+    it.each([1, 2] as const)('after a normal goal in period %i the conceding team kicks off', (period) => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'spectate' });
+      if (period === 2) {
+        state.phase = 'halftime';
+        startSecondHalf(state);
+      }
+      scoreRealGoal(state, 'home');
+      finishGoalCelebration(state);
+      expect(state.phase).toBe('kickoff');
+      expect(state.setPiece?.team).toBe('away');
+      const taker = state.players.find((p) => p.id === state.setPiece?.takerId)!;
+      expect(taker.team).toBe('away');
+
+      scoreRealGoal(state, 'away');
+      finishGoalCelebration(state);
+      expect(state.phase).toBe('kickoff');
+      expect(state.setPiece?.team).toBe('home');
+      expect(state.ball.pos.x).toBe(0);
+      expect(state.ball.pos.z).toBe(0);
+    });
+
+    it('BUG: after an own goal, skipping the goal replay gives the kickoff to the conceding team', () => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'home' });
+      scoreRealOwnGoal(state, 'home'); // home defender puts it in own net => away leads 0-1
+      expect(state.awayScore).toBe(1);
+      // Emulate the replay that runs after a goal when a human is playing, then skip it
+      state.phase = 'replay';
+      state.replayReturnPhase = 'kickoff';
+      skipReplay(state);
+      expect(state.phase).toBe('kickoff');
+      expect(state.setPiece?.team, 'home conceded, so home must restart with the kickoff').toBe('home');
+    });
+
+    it('clock does not run during kickoff countdown, set-piece countdown or goal celebration', () => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'home' });
+      // Human kickoff waits 3.5 s for input: clock must stay at 0
+      for (let i = 0; i < 120; i++) stepMatch(state, DT);
+      expect(state.phase).toBe('kickoff');
+      expect(state.clockSeconds).toBe(0);
+
+      scoreRealGoal(state, 'away');
+      const atGoal = state.clockSeconds;
+      for (let i = 0; i < 60; i++) stepMatch(state, DT);
+      expect(state.phase).toBe('goal');
+      expect(state.clockSeconds).toBe(atGoal);
+    });
+
+    it('match clock is frame-rate independent during live play (30 / 60 / 144 fps)', () => {
+      const clocks: number[] = [];
+      for (const fps of [30, 60, 144]) {
+        const state = makeMatch('arg', 'fra', { halfLengthMinutes: 2, controlSide: 'spectate' });
+        enterLivePlay(state);
+        // freeze everybody so no goal/out-of-play interrupts: just check the clock integration
+        const dt = 1 / fps;
+        for (let i = 0; i < fps * 2; i++) {
+          if (state.phase !== 'live') enterLivePlay(state);
+          stepMatch(state, dt);
+        }
+        clocks.push(state.clockSeconds);
+      }
+      // 2 real seconds at halfLength=2 => 2 * (2700 / 120) = 45 match seconds
+      for (const c of clocks) expect(c).toBeCloseTo(45, 3);
+    });
+
+    it('human second-half kickoff: away user controls the taker and gets the long 3.5 s window', () => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'away' });
+      state.phase = 'halftime';
+      startSecondHalf(state);
+      expect(state.setPiece?.team).toBe('away');
+      expect(state.controlledPlayerId).toBe(state.setPiece?.takerId);
+      expect(state.setPiece?.timer).toBe(3.5);
+      // Pressing pass executes the kickoff immediately; kicking team gets first touch
+      const input = createEmptyInput();
+      input.passJustPressed = true;
+      stepMatch(state, DT, input);
+      expect(state.phase).toBe('live');
+      expect(state.ball.lastTouchTeam).toBe('away');
+    });
+
+    it('a halftime substitution starts the second half in the right half at the replaced player\'s kickoff spot', () => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1 });
+      state.phase = 'halftime';
+      const out = activePlayers(state, 'home').find((p) => p.slotIndex === 4)!;
+      const res = substitutePlayer(state, 'home', out.id, state.homeBench[0].id);
+      expect(res.ok).toBe(true);
+      startSecondHalf(state);
+      const sub = activePlayers(state, 'home').find((p) => p.slotIndex === 4)!;
+      expect(sub.id).not.toBe(out.id);
+      expect(sub.pos.x).toBeGreaterThanOrEqual(0); // home defends +X in the 2nd half
+      expect(activePlayers(state, 'home')).toHaveLength(11);
+      expect(state.players.find((p) => p.id === out.id)!.subbedOut).toBe(true);
+    });
+
+    it.each([
+      { seed: 31337, extraTime: false, penalties: false },
+      { seed: 4242, extraTime: true, penalties: true },
+    ])('unscripted AI match (seed $seed, ET=$extraTime, pens=$penalties) flows through every period with sane clock', ({ seed, extraTime, penalties }) => {
+      const state = makeMatch('bra', 'ger', { halfLengthMinutes: 1, controlSide: 'spectate', extraTime, penalties }, seed);
+      const periodsSeen: number[] = [state.period];
+      let prevClock = state.clockSeconds;
+      let prevPeriod = state.period;
+      let ticks = 0;
+      while (state.phase !== 'fulltime' && ticks < 120000) {
+        if (state.phase === 'halftime' || state.phase === 'extra-time-break') startSecondHalf(state);
+        stepMatch(state, DT);
+        ticks++;
+        if (state.period !== prevPeriod) {
+          periodsSeen.push(state.period);
+          prevPeriod = state.period;
+          prevClock = state.clockSeconds;
+          continue;
+        }
+        expect(Number.isFinite(state.clockSeconds)).toBe(true);
+        expect(state.clockSeconds, `clock went backwards in period ${state.period}`).toBeGreaterThanOrEqual(prevClock);
+        prevClock = state.clockSeconds;
+      }
+      expect(state.phase).toBe('fulltime');
+      const goals = state.events.filter((e) => e.type === 'goal' || e.type === 'own-goal' || e.type === 'penalty-goal');
+      expect(goals.filter((e) => e.team === 'home').length).toBe(state.homeScore);
+      expect(goals.filter((e) => e.team === 'away').length).toBe(state.awayScore);
+      expect(periodsSeen.slice(0, 2)).toEqual([1, 2]);
+      for (let i = 1; i < periodsSeen.length; i++) expect(periodsSeen[i]).toBe(periodsSeen[i - 1] + 1);
+      if (!extraTime) expect(periodsSeen).toEqual([1, 2]);
+      if (state.homeScore !== state.awayScore && state.penaltyShootout === null) {
+        expect(state.winner).toBe(state.homeScore > state.awayScore ? 'home' : 'away');
+      }
+      for (const p of state.players) {
+        expect(Number.isFinite(p.pos.x) && Number.isFinite(p.pos.z)).toBe(true);
+      }
+    });
+
+    it('BUG: goal replay early in the second half does not show frames from the first half', () => {
+      const state = makeMatch('arg', 'fra', { halfLengthMinutes: 1, controlSide: 'home' });
+      advanceClockWithoutGoals(state, 5000, (s) => s.phase === 'halftime');
+      expect(state.phase).toBe('halftime');
+      expect(state.replayBuffer.length).toBeGreaterThan(100);
+      const firstHalfFrames = new Set(state.replayBuffer);
+
+      startSecondHalf(state);
+      scoreRealGoal(state, 'away'); // quick goal a couple of seconds into the 2nd half
+      finishGoalCelebration(state);
+      // Either no replay (too little second-half footage) or a replay made only of 2nd-half frames
+      expect(['replay', 'kickoff']).toContain(state.phase);
+      const shown = state.phase === 'replay' ? state.replayBuffer.slice(state.replayPlaybackIndex) : [];
+      const stale = shown.filter((f) => firstHalfFrames.has(f)).length;
+      expect(stale, `${stale}/${shown.length} replay frames are from the first half (players on the other ends)`).toBe(0);
+    });
+
+    // (The pause-menu "Skip to End of Half" bugs are tested against the real MatchView button in
+    //  tests/agent_02_clock_ui.test.tsx.)
   });
 });

@@ -34,6 +34,8 @@ export const SkillGamesScreen: React.FC<SkillGamesScreenProps> = ({ highScores, 
     wallX: 400,
     score: 0,
     streak: 0,
+    touched: null as null | { x: number; y: number; r: number; pts: number; hit: boolean },
+    savedAt: null as null | boolean,
   });
 
   useEffect(() => {
@@ -63,23 +65,28 @@ export const SkillGamesScreen: React.FC<SkillGamesScreenProps> = ({ highScores, 
           st.active = false;
           setStatusMsg('Blocked by the wall! Try curving around it.');
           st.ballX = 400; st.ballY = 360; st.vx = 0; st.vy = 0;
+          st.streak = 0;
+          st.touched = null;
+          st.savedAt = null;
         }
 
+        // Track the first target the ball passes through (swept, every frame)
+        if (st.active && !st.touched && (mode === 'shooting' || mode === 'freekick')) {
+          st.touched = st.targets.find((tg) => !tg.hit && Math.hypot(st.ballX - tg.x, st.ballY - tg.y) <= tg.r + 14) || null;
+        }
         // Check target / goal line
-        if (st.ballY <= 170) {
-          let hitPts = 0;
-          if (mode === 'shooting' || mode === 'freekick') {
-            for (const tg of st.targets) {
-              if (!tg.hit && Math.hypot(st.ballX - tg.x, st.ballY - tg.y) <= tg.r + 14) {
-                tg.hit = true;
-                hitPts = tg.pts;
-                break;
-              }
-            }
-          }
+        if (st.active && st.savedAt === null && st.ballY <= 170) {
+          st.savedAt = Math.abs(st.ballX - st.keeperX) < 28; // keeper / defender line
+        }
+        if (st.active && st.ballY <= 100) {
+          const touched = st.touched;
+          st.touched = null;
+          const hitPts = touched ? touched.pts : 0;
           const insideGoal = st.ballX > 220 && st.ballX < 580;
-          const saved = Math.abs(st.ballX - st.keeperX) < 28 && mode !== 'rondo';
+          const saved = st.savedAt === true;
+          st.savedAt = null;
           if (hitPts > 0 && !saved) {
+            touched!.hit = true;
             st.streak += 1;
             st.score += hitPts + (st.streak - 1) * 50;
             setScore(st.score);
@@ -95,7 +102,7 @@ export const SkillGamesScreen: React.FC<SkillGamesScreenProps> = ({ highScores, 
             setStatusMsg(mode === 'rondo' ? `Clean pass completed! +${pts}` : `Goal scored! +${pts} pts`);
           } else if (saved) {
             st.streak = 0;
-            setStatusMsg('Keeper saved it! Aim for the corners.');
+            setStatusMsg(mode === 'rondo' ? 'Intercepted by the defender!' : 'Keeper saved it! Aim for the corners.');
           } else {
             st.streak = 0;
             setStatusMsg('Off target! Adjust aim and curve.');
@@ -182,22 +189,24 @@ export const SkillGamesScreen: React.FC<SkillGamesScreenProps> = ({ highScores, 
     return () => cancelAnimationFrame(raf);
   }, [mode]);
 
+  const onUpdateRef = useRef(onUpdateHighScore);
+  useEffect(() => { onUpdateRef.current = onUpdateHighScore; }, [onUpdateHighScore]);
+
   useEffect(() => {
     if (!running || mode === 'practice') return;
-    const timer = window.setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          setRunning(false);
-          const finalScore = stateRef.current.score;
-          onUpdateHighScore(mode, finalScore);
-          setStatusMsg(`Drill Complete! Final Score: ${finalScore}`);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const timer = window.setInterval(() => setTimeLeft((prev) => Math.max(0, prev - 1)), 1000);
     return () => window.clearInterval(timer);
-  }, [running, mode, onUpdateHighScore]);
+  }, [running, mode]);
+
+  useEffect(() => {
+    if (!running || mode === 'practice' || timeLeft > 0) return;
+    const st = stateRef.current;
+    st.active = false; st.ballX = 400; st.ballY = 360; st.vx = 0; st.vy = 0;
+    st.touched = null; st.savedAt = null;
+    setRunning(false);
+    onUpdateRef.current(mode, st.score);
+    setStatusMsg(`Drill Complete! Final Score: ${st.score}`);
+  }, [timeLeft, running, mode]);
 
   const startDrill = (m: SkillGameType) => {
     setMode(m);
@@ -206,6 +215,10 @@ export const SkillGamesScreen: React.FC<SkillGamesScreenProps> = ({ highScores, 
     stateRef.current.active = false;
     stateRef.current.ballX = 400;
     stateRef.current.ballY = 360;
+    stateRef.current.vx = 0;
+    stateRef.current.vy = 0;
+    stateRef.current.touched = null;
+    stateRef.current.savedAt = null;
     stateRef.current.targets.forEach((t) => { t.hit = false; });
     setScore(0);
     setTimeLeft(30);
