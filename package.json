@@ -12,7 +12,8 @@
     "test": "vitest run",
     "desktop": "electron .",
     "desktop:build": "npm run build && electron-builder --linux dir",
-    "desktop:start": "npm run build && electron ."
+    "desktop:start": "npm run build && electron .",
+    "test:stress": "vitest run --config vitest.stress.config.ts"
   },
   "build": {
     "appId": "com.antigravity.fifa2026desktop",

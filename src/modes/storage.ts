@@ -51,32 +51,102 @@ export function createDefaultSave(): SaveData {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-// A tournament/career is only kept when it has every field the UI dereferences; a truncated,
-// hand-edited or imported save with a partial object is dropped instead of crashing the app.
+// A tournament/career is only kept when every field the screens read has the right type; a truncated,
+// hand-edited or imported save with a broken object is dropped (that mode resets) instead of crashing.
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
+const optNum = (v: unknown) => v === undefined || isNum(v);
+const optStr = (v: unknown) => v === undefined || isStr(v);
+const strOrNull = (v: unknown) => v === null || isStr(v);
+const isArrOf = (v: unknown, ok: (x: unknown) => boolean): boolean => Array.isArray(v) && v.every(ok);
+const isRecOf = (v: unknown, ok: (x: unknown) => boolean): boolean => isObj(v) && Object.values(v).every(ok);
+const isStrArr = (v: unknown) => isArrOf(v, isStr);
+
+const TOURNAMENT_STAGES = ['group', 'r16', 'qf', 'sf', 'third', 'final'];
+
+function isScorerTally(v: unknown): boolean {
+  return isObj(v) && isStr(v.playerId) && isStr(v.name) && isStr(v.teamId) && isNum(v.goals);
+}
+
+function isMatchScorer(v: unknown): boolean {
+  return isObj(v) && (v.team === 'home' || v.team === 'away') && isStr(v.playerId) && isStr(v.playerName)
+    && isNum(v.minute) && (v.ownGoal === undefined || isBool(v.ownGoal));
+}
+
+function isTournamentMatch(v: unknown): boolean {
+  return isObj(v) && isStr(v.id) && TOURNAMENT_STAGES.includes(v.stage as string) && optStr(v.groupName)
+    && isNum(v.matchday) && isStr(v.homeTeamId) && isStr(v.awayTeamId) && optNum(v.homeScore) && optNum(v.awayScore)
+    && optNum(v.homePen) && optNum(v.awayPen) && isBool(v.played) && optStr(v.winnerId)
+    && (v.scorers === undefined || isArrOf(v.scorers, isMatchScorer));
+}
+
 function isValidTournament(t: unknown): t is SaveData['tournament'] {
   return isObj(t)
-    && Array.isArray(t.matches)
-    && Array.isArray(t.teamIds)
-    && isObj(t.groups)
-    && typeof t.userTeamId === 'string'
-    && typeof t.currentStage === 'string'
-    && isObj(t.topScorers)
-    && isObj(t.cleanSheets);
+    && isStr(t.id) && isStr(t.name) && (t.format === 16 || t.format === 32)
+    && isStr(t.userTeamId) && isStrArr(t.teamIds)
+    && isRecOf(t.groups, isStrArr)
+    && isArrOf(t.matches, isTournamentMatch)
+    && [...TOURNAMENT_STAGES, 'complete'].includes(t.currentStage as string)
+    && strOrNull(t.championId) && strOrNull(t.runnerUpId) && strOrNull(t.thirdPlaceId)
+    && isRecOf(t.topScorers, isScorerTally)
+    && isRecOf(t.cleanSheets, (c) => isObj(c) && isStr(c.teamId) && isNum(c.count));
+}
+
+function isPlayer(v: unknown): boolean {
+  return isObj(v) && isStr(v.id) && isStr(v.name) && isNum(v.shirtNumber) && isStr(v.position) && isStr(v.subPosition)
+    && isNum(v.age) && isStr(v.nationality) && isNum(v.ovr) && isNum(v.potential) && isNum(v.value) && isNum(v.wage)
+    && isNum(v.weakFoot) && isNum(v.skillMoves) && isNum(v.fitness) && isNum(v.morale)
+    && isRecOf(v.attributes, isNum);
+}
+
+function isKit(v: unknown): boolean {
+  return isRecOf(v, isStr);
+}
+
+function isTactics(v: unknown): boolean {
+  return isObj(v) && isStr(v.formation) && isStr(v.defensiveStyle) && isStr(v.attackingStyle)
+    && isNum(v.pressing) && isNum(v.lineHeight) && isNum(v.width);
+}
+
+function isTeam(v: unknown): boolean {
+  return isObj(v) && isStr(v.id) && isStr(v.name) && isStr(v.shortName) && isStr(v.category) && isStr(v.region)
+    && isNum(v.ovr) && isNum(v.attack) && isNum(v.midfield) && isNum(v.defense) && isNum(v.budget)
+    && isKit(v.homeKit) && isKit(v.awayKit) && isStr(v.defaultFormation) && isTactics(v.defaultTactics)
+    && isArrOf(v.players, isPlayer) && isStrArr(v.startingIds) && isStrArr(v.benchIds)
+    && isStr(v.captainId) && isStr(v.penaltyTakerId) && isStr(v.freeKickTakerId) && isStr(v.cornerTakerId);
 }
 
 function isValidCareer(c: unknown): c is SaveData['career'] {
   return isObj(c)
-    && Array.isArray(c.fixtures)
-    && Array.isArray(c.leagueTeamIds)
-    && typeof c.teamId === 'string'
-    && typeof c.season === 'number'
-    && typeof c.currentMatchday === 'number'
-    && Array.isArray(c.youthProspects)
-    && Array.isArray(c.inbox)
-    && Array.isArray(c.transferHistory)
-    && Array.isArray(c.trophies)
-    && isObj(c.customTeams)
-    && isObj(c.topScorers);
+    && isStr(c.id) && isStr(c.managerName) && isStr(c.teamId) && isStr(c.objective)
+    && isNum(c.season) && isNum(c.currentMatchday) && isNum(c.budget) && isNum(c.managerRating) && isNum(c.trainingEnergy)
+    && isStrArr(c.leagueTeamIds)
+    && isArrOf(c.fixtures, (f) => isObj(f) && isStr(f.id) && isNum(f.matchday) && isStr(f.homeTeamId) && isStr(f.awayTeamId)
+      && optNum(f.homeScore) && optNum(f.awayScore) && isBool(f.played))
+    && isArrOf(c.youthProspects, isPlayer)
+    && isArrOf(c.inbox, (m) => isObj(m) && isStr(m.id) && isStr(m.date) && isStr(m.from) && isStr(m.subject) && isStr(m.body)
+      && isBool(m.read) && isStr(m.type))
+    && isArrOf(c.transferHistory, (h) => isObj(h) && isStr(h.type) && isStr(h.playerName) && isNum(h.fee)
+      && isStr(h.fromTeam) && isStr(h.toTeam) && isNum(h.season))
+    && isRecOf(c.customTeams, isTeam)
+    && isRecOf(c.topScorers, isScorerTally)
+    && isStrArr(c.trophies)
+    && isBool(c.seasonComplete);
+}
+
+/** Keep only well-formed entries of a record (custom squads / tactics). */
+function filterRec<T>(v: unknown, ok: (x: unknown) => boolean): Record<string, T> {
+  const out: Record<string, T> = {};
+  if (!isObj(v)) return out;
+  for (const [k, x] of Object.entries(v)) if (ok(x)) out[k] = x as T;
+  return out;
+}
+
+function isCustomSquad(v: unknown): boolean {
+  // Role fields may be missing (the team default is used then), but must be text when present.
+  return isObj(v) && isStrArr(v.startingIds) && isStrArr(v.benchIds) && optStr(v.captainId) && optStr(v.penaltyTakerId)
+    && optStr(v.freeKickTakerId) && optStr(v.cornerTakerId);
 }
 
 export function sanitizeSaveData(raw: unknown): SaveData {
@@ -126,14 +196,17 @@ export function sanitizeSaveData(raw: unknown): SaveData {
     settings: mergedSettings,
     tournament: isValidTournament(obj.tournament) ? obj.tournament : null,
     career: isValidCareer(obj.career) ? obj.career : null,
-    customTactics: isObj(obj.customTactics) ? (obj.customTactics as SaveData['customTactics']) : {},
-    customSquads: isObj(obj.customSquads) ? (obj.customSquads as SaveData['customSquads']) : {},
+    customTactics: filterRec<SaveData['customTactics'][string]>(obj.customTactics, isTactics),
+    customSquads: filterRec<SaveData['customSquads'][string]>(obj.customSquads, isCustomSquad),
     skillHighScores: {
       shooting: safeNum(scores.shooting),
       freekick: safeNum(scores.freekick),
       rondo: safeNum(scores.rondo),
     },
-    recentMatches: Array.isArray(obj.recentMatches) ? obj.recentMatches.slice(0, 25) : [],
+    recentMatches: Array.isArray(obj.recentMatches)
+      ? obj.recentMatches.filter((m) => isObj(m) && isStr(m.date) && isStr(m.homeTeamId) && isStr(m.awayTeamId)
+        && isNum(m.homeScore) && isNum(m.awayScore) && isStr(m.mode)).slice(0, 25)
+      : [],
   };
 }
 
