@@ -120,6 +120,8 @@ export interface MatchSettings {
   extraTime: boolean;
   penalties: boolean;
   controlSide: 'home' | 'away' | 'spectate';
+  /** Pass/shot assist for the human player. Missing means 'assisted'. */
+  assistLevel?: AssistLevel;
 }
 
 export type MatchPhase =
