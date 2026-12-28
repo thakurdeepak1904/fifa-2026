@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=FIFA 2026 Desktop Edition
+Comment=3D football simulation with World Cup 2026, Career Mode, Penalty Shootout, and Skill Games
+Exec=/home/antigravity/fifa-2026-desktop/start-desktop.sh
+Terminal=false
+Categories=Game;SportsGame;

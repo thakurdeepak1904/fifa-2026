@@ -1,0 +1,53 @@
+{
+  "name": "fifa-2026-desktop",
+  "productName": "FIFA 2026 Desktop Edition",
+  "version": "1.0.0",
+  "description": "Desktop 3D football simulation inspired by EA Sports FIFA 2026 with World Cup 2026 Tournament, Career Mode, Penalty Shootout, Skill Games, and Squad Builder.",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173 --host 127.0.0.1",
+    "test": "vitest run",
+    "desktop": "electron .",
+    "desktop:build": "npm run build && electron-builder --linux dir",
+    "desktop:start": "npm run build && electron ."
+  },
+  "build": {
+    "appId": "com.antigravity.fifa2026desktop",
+    "productName": "FIFA 2026 Desktop",
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "linux": {
+      "target": ["dir"],
+      "category": "Game",
+      "executableName": "fifa-2026-desktop"
+    },
+    "directories": {
+      "output": "dist-electron"
+    }
+  },
+  "dependencies": {
+    "@fontsource/barlow-condensed": "^5.1.0",
+    "@fontsource/inter": "^5.1.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/three": "^0.172.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.11",
+    "vitest": "^2.1.8"
+  }
+}
