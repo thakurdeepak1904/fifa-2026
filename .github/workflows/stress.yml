@@ -1,0 +1,43 @@
+name: Stress
+
+# The long stress suite (tests/stress) runs nightly and on demand, not on every push.
+on:
+  schedule:
+    - cron: '30 15 * * *' # 02:30 Melbourne summer time
+  workflow_dispatch:
+    inputs:
+      matches:
+        description: Full matches to simulate
+        default: '120'
+      tournaments:
+        description: World Cups to play to the end
+        default: '300'
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: Stress suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      STRESS_MATCHES: ${{ github.event.inputs.matches || '120' }}
+      STRESS_TOURNAMENTS: ${{ github.event.inputs.tournaments || '300' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Stress suite
+        run: npm run test:stress 2>&1 | tee stress.log
+      - name: Results
+        if: always()
+        run: |
+          echo '### Stress results' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep '^STRESS ' stress.log >> "$GITHUB_STEP_SUMMARY" || echo 'no results' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
